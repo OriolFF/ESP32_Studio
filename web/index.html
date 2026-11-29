@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>esp32_dev</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2322252b'/%3E%3Crect x='3' y='4' width='10' height='7' rx='1' fill='%234fc1ff'/%3E%3Crect x='6' y='12' width='4' height='1.5' fill='%234fc1ff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="ide.css">
+<link rel="stylesheet" href="chat/chat-panel.css">
+</head>
+<body>
+<header id="toolbar">
+  <div class="brand" title="esp32_dev">esp32<span>_dev</span></div>
+  <label class="field" title="Project">
+    <span class="lbl">Project</span>
+    <select id="project-select" aria-label="Project"></select>
+  </label>
+  <button id="btn-new-project" class="icon" title="New project">+</button>
+  <label class="field" title="Board profile">
+    <span class="lbl">Board</span>
+    <select id="board-select" aria-label="Board"></select>
+  </label>
+  <span class="sep"></span>
+  <button id="btn-run" class="primary" title="Build for the emulator and run (Cmd/Ctrl+Enter)">&#9654; Run</button>
+  <button id="btn-build-board" title="Compile for the selected ESP32 board (arduino-cli)">Build for board</button>
+  <button id="btn-upload" title="Build and flash to the board over USB">Upload</button>
+  <button id="btn-restore" title="Re-flash the retro console firmware">Restore console</button>
+  <button id="btn-sd" title="Copy project files to the board's SD card">Copy to SD</button>
+  <span class="grow"></span>
+  <label class="toggle" title="Server auto-builds on save"><input type="checkbox" id="auto-build" checked> Auto-run</label>
+</header>
+
+<main id="layout">
+  <aside id="sidebar" class="pane">
+    <div class="pane-head"><span>Files</span><span class="grow"></span>
+      <button id="btn-new-file" class="icon small" title="New file">+</button>
+      <button id="btn-refresh-tree" class="icon small" title="Refresh">&#8635;</button>
+    </div>
+    <div id="file-tree" class="tree" role="tree"></div>
+  </aside>
+  <div class="splitter v" data-var="--sidebar-w" data-min="140" data-max="480"></div>
+
+  <section id="center" class="pane-col">
+    <div id="editor-area" class="pane">
+      <div id="tabs" class="tabs" role="tablist"></div>
+      <div id="conflict-bar" class="notice" hidden></div>
+      <div id="editor" class="editor"><div class="empty-editor">Open a file from the tree.</div></div>
+    </div>
+    <div class="splitter h" data-var="--console-h" data-min="80" data-max="800" data-invert="1"></div>
+    <div id="console" class="pane"></div>
+  </section>
+  <div class="splitter v" data-var="--right-w" data-min="300" data-max="1400" data-invert="1"></div>
+
+  <section id="right" class="pane-col">
+    <div id="emu-panel" class="pane">
+      <div class="pane-head">
+        <span>Emulator</span>
+        <span id="emu-board" class="muted"></span>
+        <span class="grow"></span>
+        <button id="emu-pause" class="small" title="Pause / resume">Pause</button>
+        <button id="emu-restart" class="small" title="Restart the app">Restart</button>
+        <label class="toggle small" title="Cap FPS by estimated SPI time on the board"><input type="checkbox" id="emu-realistic"> Realistic</label>
+        <label class="toggle small" title="FPS / heap / SPI overlay"><input type="checkbox" id="emu-overlay"> Overlay</label>
+        <select id="emu-scale" class="small" title="Scale">
+          <option value="auto">Fit</option><option value="1">1x</option><option value="2">2x</option><option value="3">3x</option>
+        </select>
+      </div>
+      <div id="emu-wrap" tabindex="-1">
+        <div id="emu-container" tabindex="0" aria-label="Emulator screen. Click to give it keyboard focus."></div>
+        <div id="emu-focus-hint" class="focus-hint">Click the screen to play &middot; arrows, Z/X/A/S, Enter, Shift</div>
+        <div id="emu-message" class="emu-message" hidden></div>
+      </div>
+      <div id="emu-stats" class="emu-stats muted"></div>
+    </div>
+    <div class="splitter h" data-var="--chat-h" data-min="80" data-max="1200" data-invert="1"></div>
+    <div id="chat" class="pane"><div class="placeholder">Loading chat&hellip;</div></div>
+  </section>
+</main>
+
+<footer id="statusbar">
+  <span id="st-conn" class="conn" title="Event stream">&#9679; connecting</span>
+  <span id="st-build">no build yet</span>
+  <span id="st-problems"></span>
+  <span id="st-latency" title="Time from save to the new frame on screen"></span>
+  <span class="grow"></span>
+  <span id="st-emu"></span>
+  <span id="st-cursor"></span>
+</footer>
+
+<div id="modal-root"></div>
+<div id="toasts" aria-live="polite"></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

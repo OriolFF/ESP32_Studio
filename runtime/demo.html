@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>esp32_dev emulator demo</title>
+<style>
+  :root { color-scheme: dark; --bg: #14161a; --fg: #d8dde4; --muted: #8a93a0; --line: #2a2f37; --ok: #7fd18b; --bad: #ff8a80; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 16px; margin: 0 0 8px; }
+  #screen { width: 100%; height: min(70vh, 660px); min-height: 320px; display: flex; justify-content: center; align-items: flex-start; }
+  .bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 10px 0; color: var(--muted); }
+  .bar label { display: inline-flex; gap: 4px; align-items: center; }
+  #status { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  #status.ok { color: var(--ok); } #status.bad { color: var(--bad); }
+  #log { height: 180px; overflow: auto; background: #0c0d10; border: 1px solid var(--line); padding: 6px 8px;
+         font: 12px/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap; margin: 0; }
+  kbd { border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>esp32_dev emulator: <span id="title">loading...</span></h1>
+  <div id="screen"></div>
+  <div class="bar">
+    <label><input type="checkbox" id="overlay" checked> overlay</label>
+    <label><input type="checkbox" id="realistic"> realistic speed</label>
+    <label>scale <select id="scale"><option>auto</option><option>1</option><option>2</option><option>3</option></select></label>
+    <button id="restart">restart</button>
+    <span id="status"></span>
+  </div>
+  <div class="bar">Click the screen, then: <kbd>arrows</kbd> d-pad, <kbd>Z</kbd> A, <kbd>X</kbd> B, <kbd>A</kbd> X, <kbd>S</kbd> Y,
+    <kbd>Q</kbd>/<kbd>W</kbd> L/R, <kbd>Enter</kbd> Start, <kbd>Shift</kbd> Select, <kbd>Esc</kbd> Menu; mouse = touch.
+    Edit the project and save: it rebuilds and hot-swaps.</div>
+  <pre id="log"></pre>
+</main>
+<script type="module">
+import { createEmulator } from '/runtime/e32-runtime.js';
+
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+const log = (line) => {
+  logEl.textContent += line + '\n';
+  if (logEl.textContent.length > 50000) logEl.textContent = logEl.textContent.slice(-40000);
+  logEl.scrollTop = logEl.scrollHeight;
+};
+const status = (text, ok = true) => { $('status').textContent = text; $('status').className = ok ? 'ok' : 'bad'; };
+
+const info = await (await fetch('/demo/info')).json();
+const board = await (await fetch(info.board)).json();
+$('title').textContent = `${info.project} on ${board.name}`;
+
+const emu = await createEmulator({
+  container: $('screen'), board, storageKey: info.project.replace(/\W+/g, '_'),
+  onLog: log,
+  onStats: (s) => { window.__e32Stats = s; },
+  onError: (e) => status(`error: ${e.message}`, false),
+});
+window.emu = emu;
+window.__e32Swaps = [];
+emu.setOverlay(true);
+if (info.last?.ok) await emu.load(info.last.url);
+else status('initial build failed, see the terminal', false);
+emu.canvas.focus();
+
+$('overlay').onchange = (e) => emu.setOverlay(e.target.checked);
+$('realistic').onchange = (e) => emu.setRealisticSpeed(e.target.checked);
+$('scale').onchange = (e) => emu.setScale(e.target.value === 'auto' ? 'auto' : +e.target.value);
+$('restart').onclick = () => { emu.restart(); emu.canvas.focus(); };
+
+const es = new EventSource('/demo/events');
+es.onmessage = async (ev) => {
+  const m = JSON.parse(ev.data);
+  if (m.type !== 'build') return;
+  if (!m.ok) {
+    status(`build #${m.build} failed`, false);
+    for (const d of m.diagnostics || []) log(`${d.file}:${d.line}:${d.col}: ${d.severity}: ${d.message}`);
+    return;
+  }
+  try {
+    await emu.load(m.url);
+    const total = Date.now() - m.changedAt;
+    window.__e32Swaps.push({ build: m.build, buildMs: m.durationMs, saveToSwapMs: total });
+    status(`build #${m.build}: ${m.durationMs} ms build, hot-swapped ${total} ms after save`);
+  } catch (e) {
+    status(`load failed: ${e.message}`, false);
+  }
+};
+</script>
+</body>
+</html>

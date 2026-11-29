@@ -1,0 +1,260 @@
+// Board connection: serial port detection, serial monitor (via serial_helper.py), flashing,
+// restoring the console firmware, and the SD card tool.
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { globSimple, globToRegExp, lineSplitter, noPort, busy, badRequest, toolMissing, stripAnsi } from './util.mjs';
+import { buildError } from './builds.mjs';
+
+/** Spawn a helper by extension: .mjs/.js with node, .py with python3, .sh with bash, else directly. */
+export function spawnTool(file, args, opts) {
+  const ext = path.extname(file);
+  if (ext === '.mjs' || ext === '.js') return spawn(process.execPath, [file, ...args], opts);
+  if (ext === '.py') return spawn('python3', [file, ...args], opts);
+  if (ext === '.sh') return spawn('bash', [file, ...args], opts);
+  return spawn(file, args, opts);
+}
+
+/** Run a tool to completion, streaming lines. Resolves {code, signal, output, tail}. */
+function runTool(file, args, { env, cwd, onLine, timeoutMs, registry }) {
+  return new Promise((resolve) => {
+    const child = spawnTool(file, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    registry?.add(child);
+    const lines = [];
+    let open = 2, exit = null;
+    const timer = timeoutMs ? setTimeout(() => { lines.push(`[e32] timed out after ${timeoutMs} ms`); child.kill('SIGKILL'); }, timeoutMs) : null;
+    const handle = (stream) => (line) => { lines.push(stripAnsi(line)); onLine?.(stream, line); };
+    const done = () => {
+      if (open > 0 || !exit) return;
+      clearTimeout(timer);
+      registry?.delete(child);
+      resolve({ ...exit, output: lines.join('\n'), tail: lines.slice(-40), json: null });
+    };
+    lineSplitter(child.stdout, handle('stdout'));
+    lineSplitter(child.stderr, handle('stderr'));
+    child.stdout.on('close', () => { open--; done(); });
+    child.stderr.on('close', () => { open--; done(); });
+    child.on('error', (e) => { lines.push(e.message); exit = { code: -1, signal: null }; open = 0; done(); });
+    child.on('exit', (code, signal) => { exit = { code, signal }; done(); });
+  });
+}
+
+export class Hardware {
+  constructor({ root, boards, projects, builder, emit, env, scripts, portGlobs }) {
+    this.root = root;
+    this.boards = boards;
+    this.projects = projects;
+    this.builder = builder;
+    this.emit = emit;
+    this.env = env;
+    this.scripts = scripts; // {restoreConsole, sdcard, serialHelper}
+    this.portGlobsOverride = portGlobs; // array or null
+    this.serials = new Map(); // port -> {child, baud, decoder, closing}
+    this.flashing = new Set(); // ports
+    this.children = new Set();
+    this.nextFlashId = 1;
+  }
+
+  candidateGlobs() {
+    if (this.portGlobsOverride) return this.portGlobsOverride;
+    return ['/dev/cu.usbserial-*', '/dev/cu.wchusbserial*', '/dev/cu.SLAB_USBtoUART*', '/dev/cu.usbmodem*', ...this.boards.portGlobs()];
+  }
+
+  listPorts() {
+    const likelyRes = this.boards.portGlobs().map((g) => ({ dir: path.dirname(g), re: globToRegExp(path.basename(g)) }));
+    const seen = new Set();
+    const out = [];
+    for (const g of this.candidateGlobs()) {
+      for (const p of globSimple(g)) {
+        if (seen.has(p)) continue;
+        seen.add(p);
+        out.push({ path: p, likely: likelyRes.some((l) => path.dirname(p) === l.dir && l.re.test(path.basename(p))) });
+      }
+    }
+    return out.sort((a, b) => (b.likely - a.likely) || a.path.localeCompare(b.path));
+  }
+
+  /** Validate a requested port (must be a detected one) or pick the default. */
+  resolvePort(port) {
+    const ports = this.listPorts();
+    if (port !== undefined && port !== null && port !== '') {
+      if (typeof port !== 'string') throw badRequest('port must be a string');
+      if (!ports.some((p) => p.path === port)) throw noPort(`port not found: ${port}`);
+      return port;
+    }
+    if (ports.length === 0) throw noPort();
+    return ports[0].path;
+  }
+
+  // ---------------- serial monitor ----------------
+
+  openSerial({ port, baud = 115200 } = {}) {
+    port = this.resolvePort(port);
+    baud = Number(baud);
+    if (!Number.isInteger(baud) || baud < 300 || baud > 4_000_000) throw badRequest('bad baud rate');
+    if (this.flashing.has(port)) throw busy(`flashing ${port}`);
+    const cur = this.serials.get(port);
+    if (cur && !cur.closing) {
+      if (cur.baud === baud) return { ok: true, port };
+      this._killSerial(port, 'reopen');
+    }
+    const helper = this.scripts.serialHelper;
+    const child = spawnTool(helper, [port, String(baud)], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const s = { child, baud, decoder: new TextDecoder('utf-8'), closing: false, reason: null, stderr: '' };
+    this.serials.set(port, s);
+    child.stdout.on('data', (buf) => {
+      const text = s.decoder.decode(buf, { stream: true });
+      if (text) this.emit({ type: 'serial.data', port, text });
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (d) => { s.stderr = (s.stderr + d).slice(-2000); });
+    child.stdin.on('error', () => {});
+    s.exited = new Promise((res) => child.on('close', (code) => {
+      if (this.serials.get(port) === s) this.serials.delete(port);
+      const reason = s.reason || (s.stderr.trim() ? s.stderr.trim().split('\n').pop() : `helper exited (${code})`);
+      this.emit({ type: 'serial.closed', port, reason });
+      res();
+    }));
+    child.on('error', (e) => { s.stderr += e.message; });
+    return { ok: true, port };
+  }
+
+  _killSerial(port, reason) {
+    const s = this.serials.get(port);
+    if (!s) return Promise.resolve();
+    s.closing = true;
+    s.reason = reason;
+    this.serials.delete(port);
+    try { s.child.stdin.end(); } catch {}
+    try { s.child.kill('SIGTERM'); } catch {}
+    const t = setTimeout(() => { try { s.child.kill('SIGKILL'); } catch {} }, 1500);
+    return s.exited.finally(() => clearTimeout(t));
+  }
+
+  async closeSerial({ port } = {}) {
+    if (port) {
+      if (typeof port !== 'string') throw badRequest('port must be a string');
+      await this._killSerial(port, 'closed');
+    } else {
+      await Promise.all([...this.serials.keys()].map((p) => this._killSerial(p, 'closed')));
+    }
+    return { ok: true };
+  }
+
+  writeSerial({ port, data }) {
+    if (typeof data !== 'string') throw badRequest('data must be a string');
+    let s;
+    if (port) s = this.serials.get(port);
+    else s = [...this.serials.values()][0];
+    if (!s) throw badRequest('serial monitor is not open on that port');
+    s.child.stdin.write(data);
+    return { ok: true };
+  }
+
+  serialStatus() { return [...this.serials.entries()].map(([port, s]) => ({ port, baud: s.baud })); }
+
+  // ---------------- flashing ----------------
+
+  /** Common wrapper: lock the port, close the monitor, run, reopen the monitor, emit flash.* events. */
+  async _withPort(port, project, fn) {
+    if (this.flashing.has(port)) throw busy(`already flashing ${port}`);
+    this.flashing.add(port);
+    const flashId = String(this.nextFlashId++);
+    const t0 = Date.now();
+    const monitor = this.serials.get(port);
+    const reopenBaud = monitor ? monitor.baud : null;
+    let res;
+    try {
+      if (monitor) await this._killSerial(port, 'flash');
+      this.emit({ type: 'flash.start', flashId, ...(project ? { project } : {}), port });
+      const log = (stream, line) => this.emit({ type: 'flash.log', flashId, port, stream, line });
+      try {
+        res = await fn(log);
+      } catch (e) {
+        res = { ok: false, error: e.message };
+      }
+      res = { ok: !!res.ok, flashId, port, durationMs: Date.now() - t0, ...(project ? { project } : {}), ...strip(res) };
+      this.emit({ type: 'flash.done', ...res });
+    } finally {
+      this.flashing.delete(port);
+      if (reopenBaud) {
+        // The board resets after an upload; give it a moment, then reopen the monitor.
+        setTimeout(() => {
+          try { this.openSerial({ port, baud: reopenBaud }); } catch (e) { this.emit({ type: 'serial.closed', port, reason: `reopen failed: ${e.message}` }); }
+        }, 300);
+      }
+    }
+    return res;
+  }
+
+  async flash({ project, board, port }) {
+    const p = this.projects.get(project);
+    board = board || this.projects.boardOf(p.name);
+    this.boards.get(board);
+    if (!fs.existsSync(this.builder.scripts.esp32)) throw toolMissing(`ESP32 build script not found: ${this.builder.scripts.esp32}`);
+    port = this.resolvePort(port);
+    return this._withPort(port, p.name, (log) => this.builder.lockEsp32(p.name, async () => {
+      const r = await this.builder.runEsp32Script({ project: p.name, board, upload: true, port, onLine: log });
+      const ok = r.code === 0 && (r.json ? r.json.ok !== false : true);
+      const out = { ok, diagnostics: r.diagnostics };
+      if (r.json?.size) out.size = r.json.size;
+      if (!ok) out.error = buildError(r);
+      return out;
+    }));
+  }
+
+  async flashConsole({ port }) {
+    const script = this.scripts.restoreConsole;
+    if (!fs.existsSync(script)) throw toolMissing(`restore console script not found: ${script}`);
+    port = this.resolvePort(port);
+    return this._withPort(port, null, async (log) => {
+      const r = await runTool(script, ['--port', port], {
+        env: { ...this.env, PORT: port }, cwd: this.root, onLine: log, timeoutMs: 20 * 60_000, registry: this.children,
+      });
+      return r.code === 0 ? { ok: true } : { ok: false, error: buildError(r) };
+    });
+  }
+
+  // ---------------- SD card ----------------
+
+  async sd(cmd, { project, files, port }) {
+    const script = this.scripts.sdcard;
+    if (!fs.existsSync(script)) throw toolMissing(`sdcard tool not found: ${script}`);
+    const args = [];
+    if (cmd === 'put') {
+      if (!Array.isArray(files) || files.length === 0 || !files.every((f) => typeof f === 'string')) throw badRequest('files must be a non-empty array of project paths');
+      for (const f of files) {
+        const { abs } = this.projects.resolve(project, f);
+        let st;
+        try { st = fs.statSync(abs); } catch { throw badRequest(`not a file: ${f}`); }
+        if (!st.isFile()) throw badRequest(`not a file: ${f}`);
+        args.push(abs);
+      }
+    }
+    port = this.resolvePort(port);
+    if (this.flashing.has(port)) throw busy(`flashing ${port}`);
+    // sdcard.py needs the port to itself.
+    const monitor = this.serials.get(port);
+    const reopenBaud = monitor ? monitor.baud : null;
+    if (monitor) await this._killSerial(port, 'sdcard');
+    this.flashing.add(port);
+    try {
+      const r = await runTool(script, ['--port', port, cmd, ...args], { env: this.env, cwd: this.root, timeoutMs: 30 * 60_000, registry: this.children });
+      const output = r.output.split('\n').map((l) => l.replace(/^.*\r/, '')).join('\n');
+      return { ok: r.code === 0, output };
+    } finally {
+      this.flashing.delete(port);
+      if (reopenBaud) try { this.openSerial({ port, baud: reopenBaud }); } catch {}
+    }
+  }
+
+  close() {
+    for (const port of [...this.serials.keys()]) this._killSerial(port, 'server shutdown');
+    for (const c of this.children) try { c.kill('SIGKILL'); } catch {}
+  }
+}
+
+function strip(r) {
+  const { ok, ...rest } = r;
+  return rest;
+}

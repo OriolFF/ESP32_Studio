@@ -1,0 +1,11 @@
+node_modules/
+build/
+*.wasm
+.DS_Store
+.cache/
+projects/
+.e32-cache/
+*.o
+*.a
+.e32/
+PLAN.md

@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://esp32_dev.local/boards/schema.json",
+  "title": "esp32_dev board profile",
+  "description": "One ESP32 board. Read by the emulator (screen, limits, input), the ESP32 build (FQBN, flags, partitions) and the server (upload speed). CHANGES GO THROUGH THE LEAD AGENT ONLY.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "verified", "mcu", "free_heap_bytes", "psram", "flash_bytes", "display", "touch", "buttons", "input", "audio", "sd", "hal", "arduino_fqbn", "upload_speed", "build_flags"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$", "description": "Matches the file name (boards/<id>.json)." },
+    "name": { "type": "string", "minLength": 1 },
+    "description": { "type": "string" },
+    "url": { "type": "string" },
+    "verified": { "type": "boolean", "description": "true only when an app has been built, flashed and seen running on this real board." },
+    "mcu": { "enum": ["esp32", "esp32s2", "esp32s3", "esp32c3", "esp32c6"] },
+    "cpu_mhz": { "type": "integer", "minimum": 1 },
+    "free_heap_bytes": { "type": "integer", "minimum": 1024, "description": "Heap the app can count on with the HAL (and Bluetooth, when used) running. The emulator enforces it as the malloc budget." },
+    "psram": { "type": "boolean" },
+    "psram_bytes": { "type": "integer", "minimum": 0 },
+    "flash_bytes": { "type": "integer", "minimum": 1048576 },
+
+    "display": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["driver", "width", "height", "rotation", "color", "swap_bytes", "bus"],
+      "properties": {
+        "driver": { "type": "string", "description": "TFT_eSPI driver, e.g. ST7796, ILI9341, ILI9342, ST7789." },
+        "width": { "type": "integer", "minimum": 1, "description": "Logical width after rotation (what e32_screen_w returns)." },
+        "height": { "type": "integer", "minimum": 1, "description": "Logical height after rotation." },
+        "native_width": { "type": "integer", "minimum": 1, "description": "Panel width before rotation (TFT_WIDTH)." },
+        "native_height": { "type": "integer", "minimum": 1, "description": "Panel height before rotation (TFT_HEIGHT)." },
+        "rotation": { "type": "integer", "minimum": 0, "maximum": 3 },
+        "color": { "const": "rgb565" },
+        "swap_bytes": { "type": "boolean", "description": "Send RGB565 high byte first (TFT_eSPI setSwapBytes(true))." },
+        "invert": { "type": "boolean" },
+        "bus": { "enum": ["spi", "parallel8"] },
+        "spi_port": { "enum": ["HSPI", "VSPI", "FSPI"] },
+        "spi_hz": { "type": "integer", "minimum": 1, "description": "Write clock. The emulator's realistic-speed mode uses it to estimate send time per frame." },
+        "spi_read_hz": { "type": "integer", "minimum": 1 },
+        "bus_bytes_per_sec": { "type": "integer", "minimum": 1, "description": "For parallel buses: effective pixel bytes per second (emulator speed estimate)." },
+        "dma": { "type": "boolean" },
+        "backlight_on": { "enum": ["HIGH", "LOW"] },
+        "pins": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": -1 },
+          "description": "GPIO numbers: miso, mosi, sclk, cs, dc, rst, bl, and d0..d7/wr/rd for parallel. -1 = not connected."
+        }
+      }
+    },
+
+    "touch": {
+      "description": "null when the board has no touch panel.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["xpt2046", "ft6236", "cst816", "gt911"] },
+            "cs": { "type": "integer", "minimum": -1 },
+            "irq": { "type": "integer", "minimum": -1 },
+            "spi_hz": { "type": "integer", "minimum": 1 },
+            "shared_bus": { "type": "boolean", "description": "Touch shares the display SPI bus: release the TFT (endWrite) before reading." },
+            "pins": { "type": "object", "additionalProperties": { "type": "integer", "minimum": -1 } },
+            "calibration": {
+              "type": "object",
+              "description": "Raw -> screen mapping. Backend specific; see hal/esp32.",
+              "additionalProperties": { "type": ["number", "boolean", "string"] }
+            }
+          }
+        }
+      ]
+    },
+
+    "buttons": {
+      "type": "array",
+      "description": "Physical buttons on the board, each mapped to an e32_button name.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pin", "button", "active"],
+        "properties": {
+          "pin": { "type": "integer", "minimum": 0 },
+          "button": { "enum": ["UP", "DOWN", "LEFT", "RIGHT", "A", "B", "X", "Y", "L", "R", "START", "SELECT", "MENU"] },
+          "active": { "enum": ["LOW", "HIGH"] },
+          "pull": { "enum": ["up", "down", "none"] },
+          "label": { "type": "string" },
+          "adc": { "type": "object", "description": "For resistor-ladder / analog joystick inputs (e.g. ODROID-GO).", "additionalProperties": { "type": ["number", "string"] } }
+        }
+      }
+    },
+
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bluepad32"],
+      "properties": {
+        "bluepad32": { "type": "boolean", "description": "Build with Bluepad32 Bluetooth pad support (needs the esp32-bluepad32 core)." },
+        "ble": { "type": "boolean", "description": "Allow BLE pads. false on the FNK0114S (BLE scanning starves the classic link)." },
+        "known_pads": { "type": "boolean", "description": "Use the known-pads table + SDP bypass (GameSir G7 Pro fix)." }
+      }
+    },
+
+    "audio": {
+      "description": "null when the board has no audio output.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["dac", "i2s", "pwm", "buzzer"] },
+            "pin": { "type": "integer", "minimum": 0 },
+            "dac_channel": { "type": "integer", "minimum": 1, "maximum": 2 },
+            "amp_enable_pin": { "type": "integer", "minimum": -1 },
+            "amp_enable_level": { "enum": ["LOW", "HIGH"] },
+            "i2s_pins": { "type": "object", "additionalProperties": { "type": "integer", "minimum": -1 } },
+            "sample_rate": { "type": "integer", "minimum": 4000 }
+          }
+        }
+      ]
+    },
+
+    "sd": {
+      "description": "null when the board has no SD slot.",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bus", "cs"],
+          "properties": {
+            "bus": { "enum": ["HSPI", "VSPI", "FSPI", "SDMMC", "shared"] },
+            "cs": { "type": "integer", "minimum": -1 },
+            "sclk": { "type": "integer", "minimum": -1 },
+            "miso": { "type": "integer", "minimum": -1 },
+            "mosi": { "type": "integer", "minimum": -1 },
+            "hz": { "type": "integer", "minimum": 1 },
+            "filesystem": { "enum": ["fat32"] }
+          }
+        }
+      ]
+    },
+
+    "hal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["band_height", "draw_list_bytes"],
+      "properties": {
+        "band_height": { "type": "integer", "minimum": 1, "description": "Rows per strip buffer. Two buffers of width*band_height*2 bytes are allocated (double-buffered DMA)." },
+        "draw_list_bytes": { "type": "integer", "minimum": 1024, "description": "Size of the per-frame draw list arena. Same in the emulator so overflow shows up there first." },
+        "framebuffer": { "type": "boolean", "description": "Use a full framebuffer instead of strips (PSRAM boards only)." }
+      }
+    },
+
+    "arduino_fqbn": { "type": "string", "pattern": "^[^:]+:[^:]+:[^:]+(:.+)?$", "description": "Full FQBN including board options." },
+    "arduino_core": { "type": "string", "description": "Core to install, e.g. esp32-bluepad32:esp32@4.1.0." },
+    "libraries": { "type": "array", "items": { "type": "string" }, "description": "arduino-cli libraries, name@version." },
+    "upload_speed": { "type": "integer", "minimum": 9600 },
+    "serial_baud": { "type": "integer", "minimum": 9600 },
+    "usb_port_glob": { "type": "string", "description": "Where the board usually appears, e.g. /dev/cu.usbserial-*." },
+    "partitions": { "type": "string", "description": "Path (relative to boards/) of a partitions.csv copied into the sketch, or omitted to use the FQBN's PartitionScheme." },
+    "build_flags": { "type": "array", "items": { "type": "string" }, "description": "Extra -D flags for C and C++ (TFT_eSPI setup etc.)." },
+    "opt_flags": { "type": "array", "items": { "type": "string" } },
+    "link_flags": { "type": "array", "items": { "type": "string" } },
+    "notes": { "type": "array", "items": { "type": "string" } }
+  }
+}

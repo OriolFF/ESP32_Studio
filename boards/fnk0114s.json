@@ -1,0 +1,76 @@
+{
+  "$schema": "./schema.json",
+  "id": "fnk0114s",
+  "name": "Freenove FNK0114S",
+  "description": "ESP32-32E (ESP32-D0WD-V3, no PSRAM, 4 MB flash), 4.0\" 480x320 ST7796 on HSPI, XPT2046 touch on the same bus, microSD on VSPI, DAC speaker.",
+  "verified": false,
+  "mcu": "esp32",
+  "cpu_mhz": 240,
+  "free_heap_bytes": 60000,
+  "psram": false,
+  "flash_bytes": 4194304,
+  "display": {
+    "driver": "ST7796",
+    "width": 480,
+    "height": 320,
+    "native_width": 320,
+    "native_height": 480,
+    "rotation": 1,
+    "color": "rgb565",
+    "swap_bytes": true,
+    "bus": "spi",
+    "spi_port": "HSPI",
+    "spi_hz": 80000000,
+    "spi_read_hz": 20000000,
+    "dma": true,
+    "backlight_on": "HIGH",
+    "pins": { "miso": 12, "mosi": 13, "sclk": 14, "cs": 15, "dc": 2, "rst": -1, "bl": 27 }
+  },
+  "touch": {
+    "type": "xpt2046",
+    "cs": 33,
+    "spi_hz": 2500000,
+    "shared_bus": true,
+    "calibration": {
+      "source": "retro_bt/src/ui.cpp touchRead (rotation 1)",
+      "z_min": 400,
+      "raw_agree": 40,
+      "raw_x_min": 350,
+      "raw_x_span": 3304,
+      "raw_y_min": 303,
+      "raw_y_span": 3458
+    }
+  },
+  "buttons": [
+    { "pin": 0, "button": "MENU", "active": "LOW", "pull": "up", "label": "BOOT" }
+  ],
+  "input": { "bluepad32": true, "ble": false, "known_pads": true },
+  "audio": { "type": "dac", "pin": 26, "dac_channel": 2, "amp_enable_pin": 4, "amp_enable_level": "LOW", "sample_rate": 22050 },
+  "sd": { "bus": "VSPI", "cs": 5, "sclk": 18, "miso": 19, "mosi": 23, "hz": 40000000, "filesystem": "fat32" },
+  "hal": { "band_height": 16, "draw_list_bytes": 16384, "framebuffer": false },
+  "arduino_fqbn": "esp32-bluepad32:esp32:esp32:PartitionScheme=no_ota,CPUFreq=240,FlashMode=qio,FlashFreq=80,UploadSpeed=460800",
+  "arduino_core": "esp32-bluepad32:esp32@4.1.0",
+  "libraries": ["TFT_eSPI@2.5.43"],
+  "upload_speed": 460800,
+  "serial_baud": 115200,
+  "usb_port_glob": "/dev/cu.usbserial-*",
+  "partitions": "fnk0114s/partitions.csv",
+  "build_flags": [
+    "-DUSER_SETUP_LOADED=1", "-DST7796_DRIVER=1", "-DTFT_WIDTH=320", "-DTFT_HEIGHT=480",
+    "-DTFT_BL=27", "-DTFT_BACKLIGHT_ON=HIGH",
+    "-DTFT_MISO=12", "-DTFT_MOSI=13", "-DTFT_SCLK=14", "-DTFT_CS=15", "-DTFT_DC=2", "-DTFT_RST=-1",
+    "-DTOUCH_CS=33",
+    "-DLOAD_GLCD=1", "-DLOAD_FONT2=1", "-DLOAD_FONT4=1",
+    "-DSPI_FREQUENCY=80000000", "-DSPI_READ_FREQUENCY=20000000", "-DSPI_TOUCH_FREQUENCY=2500000",
+    "-DUSE_HSPI_PORT=1"
+  ],
+  "opt_flags": ["-O2", "-fjump-tables", "-ftree-switch-conversion", "-fno-tree-vectorize", "-frename-registers"],
+  "link_flags": ["-Wl,--wrap=uni_bt_sdp_query_start"],
+  "notes": [
+    "Values copied from retro/retro_bt/config.h and build.sh (2026-11-27).",
+    "Upload at 460800: 921600 fails on this board.",
+    "partitions.csv is the console's layout (app 2 MB, nesrom, spiffs) so flashing an app leaves the console's data partitions where they are.",
+    "IRAM is nearly full with BTstack (~5 KB free); keep IRAM_ATTR use minimal.",
+    "SD card must be FAT32, not exFAT."
+  ]
+}
