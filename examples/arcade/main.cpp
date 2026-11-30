@@ -3,7 +3,8 @@
 // You are a moth carrying a lantern through an endless cave. The lantern burns down over
 // time; catch sparks to keep it lit. Bats drift in from the right: touch one and you lose a
 // life, but a FLASH of the lantern (costs light) burns every bat nearby into a spark. Walls
-// and spikes hurt too. The cave narrows and speeds up the further you get.
+// and spikes hurt too. The cave narrows and speeds up the further you get, and new foes join
+// along the way: spiders on threads, weaving wisps, then armored beetles that only dodging beats.
 //
 // Controls: d-pad / arrows move, A (Z key) = flash, START (Enter) = start / pause,
 // MENU (Escape) or B (X key) when paused / game over = back to the title screen.
@@ -14,6 +15,7 @@
 // by. Only wall tiles are drawn (open space is E32_TILE_EMPTY over the clear colour), so a
 // frame is typically ~200 tile commands (~4-5 KB of draw list; the worst case, 7 rock rows
 // top and bottom, is ~9 KB of the 16 KB) and bands with nothing moving are skipped. Movement uses dt_ms, so the game plays the same at 30 or 60 fps.
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -40,7 +42,9 @@ static const e32_tilemap CAVE_MAP = {&TILESET, CELL, CELL, COLS, ROWS, cave};
 
 static uint32_t rnd(uint32_t n) { return e32_random() % n; }
 
-static int min_gap = 12;  // open rows at least; shrinks with difficulty
+static const int GAP_START = 15, GAP_END = 7;  // widest open rows allowed: at the start / at the end
+static int min_gap = 12;         // open rows at least; shrinks with difficulty
+static int max_gap = GAP_START;  // open rows at most; shrinks with difficulty, squeezing the walls in
 
 static void gen_column(int c) {
     if (rnd(3) == 0) gen_top += (int)rnd(3) - 1;
@@ -49,6 +53,11 @@ static void gen_column(int c) {
     if (gen_bot < 1) gen_bot = 1;
     while (ROWS - gen_top - gen_bot < min_gap) {
         if (gen_top > gen_bot) gen_top--; else gen_bot--;
+    }
+    // The cave narrows: grow the thinner wall (one row per column at most, since max_gap
+    // drops one step at a time), so the tunnel still wanders up and down.
+    while (ROWS - gen_top - gen_bot > max_gap) {
+        if (gen_top < gen_bot || (gen_top == gen_bot && rnd(2))) gen_top++; else gen_bot++;
     }
     while (gen_top > 7) gen_top--;
     while (gen_bot > 7) gen_bot--;
@@ -63,8 +72,8 @@ static void gen_column(int c) {
     }
     // spikes, only where the gap can afford it
     const int gap = ROWS - gen_top - gen_bot;
-    if (gap > min_gap - 1 && rnd(8) == 0) cave[gen_top * COLS + c] = T_STALACTITE;
-    else if (gap > min_gap - 1 && rnd(8) == 0) cave[(ROWS - gen_bot - 1) * COLS + c] = T_STALAGMITE;
+    if (gap > GAP_END && rnd(8) == 0) cave[gen_top * COLS + c] = T_STALACTITE;
+    else if (gap > GAP_END && rnd(8) == 0) cave[(ROWS - gen_bot - 1) * COLS + c] = T_STALAGMITE;
 }
 
 static void shift_cave(void) {
@@ -77,6 +86,7 @@ static void shift_cave(void) {
 static void reset_cave(void) {
     gen_top = gen_bot = 2;
     min_gap = 12;
+    max_gap = GAP_START;
     scroll_px = 0;
     for (int c = 0; c < COLS; c++) gen_column(c);
 }
@@ -143,6 +153,7 @@ static const Note SFX_HIT[] = {{240, 70}, {180, 90}, {120, 200}};
 static const Note SFX_OVER[] = {{392, 160}, {330, 160}, {262, 160}, {196, 420}};
 static const Note SFX_PAUSE[] = {{880, 40}, {660, 60}};
 static const Note SFX_LOW[] = {{300, 40}};
+static const Note SFX_NEW_FOE[] = {{330, 60}, {311, 60}, {330, 60}, {247, 140}};
 
 // ---- game state -------------------------------------------------------------------------
 enum State { TITLE, PLAY, DYING, PAUSED, GAME_OVER };
@@ -150,7 +161,21 @@ static State state = TITLE;
 static uint32_t state_ms = 0;  // time in the current state
 
 struct Ent { float x, y, vx, vy, t; uint8_t kind, alive; };
-enum { E_SPARK = 1, E_BAT = 2 };
+// Spider: vy = thread anchor y, vx = drop depth. Wisp: vy = centre line, vx = amplitude.
+// Beetle: t < BEETLE_WARN_S = aiming off screen (a "!" warns), then charges; flash can't burn it.
+enum { E_SPARK = 1, E_BAT, E_SPIDER, E_WISP, E_BEETLE };
+static const float BEETLE_WARN_S = 0.9f;
+
+// New foes join as the run goes on: distance flown (px) that unlocks each one.
+struct Foe { float at; const char *name, *hint; };
+static const Foe FOES[] = {
+    {2000, "SPIDERS", "they drop from the ceiling"},
+    {5000, "WISPS", "they weave up and down"},
+    {9000, "BEETLES", "armored: flash won't stop them, dodge!"},
+};
+static const int FOE_COUNT = sizeof FOES / sizeof FOES[0];
+static int foes_unlocked;          // how many of FOES can spawn now
+static int32_t foe_ms, banner_ms;  // next foe spawn; "NEW FOE" banner time left
 static const int MAX_ENTS = 24;
 static Ent ents[MAX_ENTS];
 
@@ -204,8 +229,8 @@ static void respawn_moth(void) {
     light = 100;
     invuln_ms = 2000;
     flash_ms = 0;
-    for (Ent &e : ents)  // clear bats close to the respawn point
-        if (e.alive && e.kind == E_BAT && e.x < 220) e.alive = 0;
+    for (Ent &e : ents)  // clear foes close to the respawn point
+        if (e.alive && e.kind != E_SPARK && e.x < 220) e.alive = 0;
 }
 
 static void new_game(void) {
@@ -218,6 +243,9 @@ static void new_game(void) {
     speed = 70;
     spark_ms = 600;
     bat_ms = 2500;
+    foes_unlocked = 0;
+    foe_ms = 0;
+    banner_ms = 0;
     flash_cool_ms = 0;
     low_beep_ms = 0;
     new_record = false;
@@ -266,6 +294,23 @@ static void go_title(void) {
 }
 
 // ---- update -----------------------------------------------------------------------------
+static void spawn_foe(uint8_t kind) {
+    const float sx = (float)W + 8;
+    const int c = COLS - 1;  // the column entering on the right
+    const float open = (float)(ROWS - col_top[c] - col_bot[c]) * CELL;
+    if (kind == E_SPIDER) {
+        const float anchor = HUD_H + col_top[c] * CELL;
+        Ent *e = spawn(E_SPIDER, sx, anchor + 10);
+        if (e) { e->vy = anchor; e->vx = open * 0.75f - 12; e->t = 0; }
+    } else if (kind == E_WISP) {
+        Ent *e = spawn(E_WISP, sx, gap_center_y(sx - 16));
+        if (e) { e->vy = e->y; e->vx = open / 2 - 14 < 48 ? open / 2 - 14 : 48; }
+    } else {
+        Ent *e = spawn(E_BEETLE, (float)W + 12, my);
+        if (e) e->t = 0;
+    }
+}
+
 static void scroll_cave(float px) {
     scroll_px += px;
     while (scroll_px >= CELL) {
@@ -280,8 +325,11 @@ static void update_play(float dt, uint32_t held, uint32_t pressed, bool touching
     dist_px += speed * dt;
     speed = 70 + dist_px / 160.0f;
     if (speed > 170) speed = 170;
-    min_gap = 12 - (int)(dist_px / 3000);
-    if (min_gap < 7) min_gap = 7;
+    max_gap = GAP_START - (int)(dist_px / 1500);  // one row narrower every ~1500 px
+    if (max_gap < GAP_END) max_gap = GAP_END;
+    min_gap = 12 - (int)(dist_px / 2000);
+    if (min_gap < GAP_END - 1) min_gap = GAP_END - 1;
+    if (min_gap > max_gap) min_gap = max_gap;
     scroll_cave(speed * dt);
 
     // steering: pad sets a target velocity, touch pulls the moth toward the finger
@@ -340,6 +388,22 @@ static void update_play(float dt, uint32_t held, uint32_t pressed, bool touching
         if (gapms < 700) gapms = 700;
         bat_ms = gapms + (int32_t)rnd(800);
     }
+    while (foes_unlocked < FOE_COUNT && dist_px >= FOES[foes_unlocked].at) {
+        foes_unlocked++;
+        banner_ms = 2800;
+        foe_ms = 1200;  // the new foe shows up right after its banner appears
+        sfx(SFX_NEW_FOE);
+        e32_log("arcade: new foe %s", FOES[foes_unlocked - 1].name);
+    }
+    if (banner_ms > 0) banner_ms -= dms;
+    if (foes_unlocked > 0 && (foe_ms -= dms) <= 0) {
+        // the newest foe is a bit more likely, so it gets introduced properly
+        const int pick = rnd(3) == 0 ? foes_unlocked - 1 : (int)rnd((uint32_t)foes_unlocked);
+        spawn_foe((uint8_t)(E_SPIDER + pick));
+        int32_t gapms = 4200 - (int32_t)(dist_px / 6);
+        if (gapms < 1300) gapms = 1300;
+        foe_ms = gapms + (int32_t)rnd(1500);
+    }
 
     // entities
     const float fr = FLASH_R * (1.0f - (float)flash_ms / FLASH_MS);  // ring radius now
@@ -360,19 +424,33 @@ static void update_play(float dt, uint32_t held, uint32_t pressed, bool touching
                 sfx(SFX_SPARK);
             }
         } else {
-            // bats drift left and lazily home in on the moth's height, with a flap wobble
-            e.vy += ((my > e.y ? 40.f : -40.f) - e.vy) * dt;
-            e.x += (e.vx - speed * 0.6f) * dt;
-            e.y += (e.vy + 26.0f * ((int)(e.t * 4) % 2 ? 1 : -1)) * dt;
+            if (e.kind == E_BAT) {
+                // bats drift left and lazily home in on the moth's height, with a flap wobble
+                e.vy += ((my > e.y ? 40.f : -40.f) - e.vy) * dt;
+                e.x += (e.vx - speed * 0.6f) * dt;
+                e.y += (e.vy + 26.0f * ((int)(e.t * 4) % 2 ? 1 : -1)) * dt;
+            } else if (e.kind == E_SPIDER) {
+                // scrolls with the rock it hangs from; drops down and climbs back up its thread
+                e.x -= speed * dt;
+                e.y = e.vy + 10 + e.vx * (0.5f - 0.5f * cosf(e.t * 2.2f));
+            } else if (e.kind == E_WISP) {
+                // faster than the cave, weaving through it (walls don't stop a ghost)
+                e.x -= (speed * 0.5f + 70) * dt;
+                e.y = e.vy + sinf(e.t * 3.5f) * e.vx;
+            } else {  // E_BEETLE: aim at the moth's height off screen, then charge
+                if (e.t < BEETLE_WARN_S) e.y += (my - e.y) * 3 * dt;
+                else e.x -= (speed + 250) * dt;
+            }
             const float dx = mx - e.x, dy = my - e.y, d2 = dx * dx + dy * dy;
-            if (flash_ms > 0 && d2 < (fr + 10) * (fr + 10)) {
+            if (flash_ms > 0 && e.kind != E_BEETLE && d2 < (fr + 10) * (fr + 10)) {
+                bonus += e.kind == E_BAT ? 50 : 75;
                 e.kind = E_SPARK;  // burned: it drops a spark
                 e.t = 0;
-                bonus += 50;
                 sfx(SFX_BURN);
                 continue;
             }
-            if (d2 < 11 * 11) lose_life("bat");
+            static const char *const WHY[] = {"", "", "bat", "spider", "wisp", "beetle"};
+            if (d2 < 11 * 11) lose_life(WHY[e.kind]);
         }
         if (e.x < -20 || e.y < 0 || e.y > H + 16) e.alive = 0;
     }
@@ -410,9 +488,21 @@ static void draw_world(void) {
         const int x = (int)e.x - CELL / 2, y = (int)e.y - CELL / 2;
         if (e.kind == E_SPARK) {
             draw_sprite(((anim_ms / 110 + i) & 1) ? S_SPARK_BIG : S_SPARK_SMALL, x, y, E32_FLIP_NONE);
-        } else {
+        } else if (e.kind == E_BAT) {
             const uint32_t flip = mx > e.x ? E32_FLIP_X : E32_FLIP_NONE;  // bats turn to face the moth
             draw_sprite(((anim_ms / 140 + i) & 1) ? S_BAT_UP : S_BAT_DOWN, x, y, flip);
+        } else if (e.kind == E_SPIDER) {
+            e32_draw_line((int)e.x, (int)e.vy, (int)e.x, (int)e.y - 6, E32_RGB(150, 140, 180));
+            draw_sprite(S_SPIDER, x, y, ((anim_ms / 220 + i) & 1) ? E32_FLIP_X : E32_FLIP_NONE);
+        } else if (e.kind == E_WISP) {
+            draw_sprite(((anim_ms / 120 + i) & 1) ? S_WISP_A : S_WISP_B, x, y, E32_FLIP_NONE);
+        } else if (e.t < BEETLE_WARN_S) {  // beetle about to charge: a blinking warning at the edge
+            if ((anim_ms / 120) % 2) {
+                e32_fill_rect(W - 22, (int)e.y - 10, 18, 20, E32_RGB(120, 20, 30));
+                e32_draw_text(W - 18, (int)e.y - 8, "!", E32_YELLOW, E32_NO_BG, 2);
+            }
+        } else {
+            draw_sprite(((anim_ms / 60 + i) & 1) ? S_BEETLE_A : S_BEETLE_B, x, y, E32_FLIP_NONE);
         }
     }
 }
@@ -496,7 +586,17 @@ static void draw(void) {
     draw_world();
     switch (state) {
     case TITLE: draw_title(); break;
-    case PLAY: case DYING: draw_moth(); draw_hud(); break;
+    case PLAY: case DYING:
+        draw_moth();
+        draw_hud();
+        if (banner_ms > 0 && foes_unlocked > 0) {
+            const Foe &f = FOES[foes_unlocked - 1];
+            char buf[32];
+            snprintf(buf, sizeof buf, "NEW: %s", f.name);
+            text_center_shadow(buf, 30, E32_RGB(255, 120, 120), E32_RGB(60, 10, 20), 3);
+            text_center(f.hint, 58, E32_WHITE, 1);
+        }
+        break;
     case PAUSED:
         draw_moth();
         draw_hud();
