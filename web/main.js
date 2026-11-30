@@ -13,6 +13,7 @@ import { createConsole } from './ui/console.js';
 import { createEmulatorPanel } from './ui/emulator.js';
 import { loadMonaco } from './ui/monaco.js';
 import { createEditorManager, registerE32LanguageHelp } from './ui/editor.js';
+import { openDevicesDialog } from './ui/devices.js';
 
 const api = createApi();
 const bus = createEventBus();
@@ -32,6 +33,7 @@ const state = {
   pendingRun: false,
   lastLatency: null,
   serialOpen: new Set(),
+  ports: [],             // last /api/ports answer
 };
 const saveTimer = createSaveTimer();
 const projectName = () => state.project?.name || '';
@@ -45,6 +47,7 @@ const con = createConsole($('#console'), {
     close: (port) => serialClose(port),
     write: (port, data) => api('POST', '/api/serial/write', { port: port || undefined, data }).catch((e) => toast(e.message, 'err')),
     refreshPorts: () => refreshPorts(),
+    portChanged: (port) => { if (port) store('port', port); updateDeviceLabel(); },
   },
 });
 con.setSerialOpen(false);
@@ -316,6 +319,45 @@ async function withBusy(btn, fn) {
   try { return await fn(); } finally { btn.classList.remove('busy'); btn.disabled = false; }
 }
 const portOrUndef = () => con.port || undefined;
+// The board's port name changes when it is replugged (e.g. usbserial-130 -> usbserial-110), so
+// re-read the port list right before talking to the board instead of trusting the page-load list.
+async function freshPort() {
+  const before = portOrUndef();
+  await refreshPorts();
+  const now = portOrUndef();
+  if (before && now !== before) con.log('board', `port ${before} is gone; using ${now || 'none'}`, 'sys');
+  return now;
+}
+const boardName = (id) => state.boards.find((b) => b.id === id)?.name || null;
+function updateDeviceLabel() {
+  const port = portOrUndef();
+  const n = state.ports.length;
+  $('#device-label').textContent = port ? port.replace(/^\/dev\/(cu|tty)\./, '') + (n > 1 ? ` (+${n - 1})` : '') : 'No device';
+  $('#btn-devices').classList.toggle('warn', n === 0);
+}
+/** Devices dialog; applies the choice. Resolves the chosen port, or null if cancelled. */
+async function chooseDevice() {
+  const r = await openDevicesDialog({ api, current: portOrUndef(), boardName, currentBoard: state.board,
+    onLog: (text, kind) => con.log('board', text, kind) });
+  if (!r) { await refreshPorts(); return null; }
+  store('port', r.port);
+  await refreshPorts();
+  con.log('board', `device: ${r.port}`, 'sys');
+  if (r.boardId && r.boardId !== state.board
+    && await confirmModal('Switch board profile', `The device runs firmware for ${boardName(r.boardId)}, but the IDE board is ${boardName(state.board) || state.board}.\n\nSwitch the IDE board to ${boardName(r.boardId)}?`, { confirmLabel: 'Switch' })) {
+    await selectBoard(r.boardId);
+  }
+  return r.port;
+}
+/**
+ * The port for a board action. With several devices plugged in and none picked yet (or the
+ * picked one gone), ask first. Resolves null when the user cancels.
+ */
+async function ensureDevice() {
+  const port = await freshPort();
+  if (state.ports.length > 1 && store('port') !== port) return chooseDevice();
+  return port;
+}
 
 async function buildForBoard() {
   await withBusy($('#btn-build-board'), async () => {
@@ -330,7 +372,8 @@ async function buildForBoard() {
 }
 
 async function upload() {
-  const port = portOrUndef();
+  const port = await ensureDevice();
+  if (port === null) return;
   const ok = await confirmModal('Upload to board',
     `Build ${projectName()} for ${state.board} and flash it to ${port || 'the first USB serial port'}?\n\n`
     + 'This replaces the firmware on the board (e.g. the retro console). Use "Restore console" to put it back.',
@@ -347,7 +390,8 @@ async function upload() {
 }
 
 async function restoreConsole() {
-  const port = portOrUndef();
+  const port = await ensureDevice();
+  if (port === null) return;
   const ok = await confirmModal('Restore console firmware',
     `Rebuild and flash the retro console firmware (retro_bt) to ${port || 'the first USB serial port'}?\n\n`
     + 'The app currently on the board will be replaced. This takes a minute or two.',
@@ -365,6 +409,7 @@ async function restoreConsole() {
 
 async function copyToSd() {
   await refreshFiles();
+  if (await ensureDevice() === null) return;
   const files = state.project?.files || [];
   const list = h('div', { class: 'file-list' }, ...(files.length ? files.map((f) => h('label', {},
     h('input', { type: 'checkbox', value: f.path, checked: f.path.startsWith('assets/') }),
@@ -396,10 +441,14 @@ async function copyToSd() {
 async function refreshPorts() {
   try {
     const ports = await api('GET', '/api/ports');
-    con.setPorts(ports);
-  } catch (err) { con.setPorts([]); con.log('serial', `ports: ${err.message}`, 'err'); }
+    state.ports = ports;
+    con.setPorts(ports, store('port'));
+  } catch (err) { state.ports = []; con.setPorts([]); con.log('serial', `ports: ${err.message}`, 'err'); }
+  updateDeviceLabel();
 }
 async function serialOpen(port, baud) {
+  await freshPort();
+  port = portOrUndef();
   try {
     const res = await api('POST', '/api/serial/open', { port: port || undefined, baud });
     state.serialOpen.add(res.port);
@@ -475,6 +524,7 @@ $('#btn-new-file').addEventListener('click', newFile);
 $('#btn-refresh-tree').addEventListener('click', refreshFiles);
 $('#btn-run').addEventListener('click', async () => { if (editorMgr?.dirtyPaths().length) await editorMgr.saveAll(); runWasm({ reason: 'run', focusProblems: true }); });
 $('#btn-build-board').addEventListener('click', buildForBoard);
+$('#btn-devices').addEventListener('click', () => chooseDevice());
 $('#btn-upload').addEventListener('click', upload);
 $('#btn-restore').addEventListener('click', restoreConsole);
 $('#btn-sd').addEventListener('click', copyToSd);
@@ -544,6 +594,7 @@ async function boot() {
     return;
   }
   refreshPorts();
+  window.addEventListener('focus', () => refreshPorts());  // e.g. after replugging the board
   api('GET', '/api/health').then((hl) => {
     const missing = Object.entries(hl.tools || {}).filter(([, v]) => !v).map(([k]) => k);
     if (missing.length) con.log('build', `[ide] tools missing on the server: ${missing.join(', ')}`, 'warn');
@@ -567,5 +618,5 @@ async function boot() {
 }
 
 // Handy for debugging and browser-driven tests.
-window.e32Ide = { api, bus, state, emu, get editor() { return editorMgr; }, runWasm, openProject, selectBoard };
+window.e32Ide = { api, bus, state, emu, get editor() { return editorMgr; }, runWasm, openProject, selectBoard, chooseDevice };
 boot();

@@ -100,6 +100,8 @@ Both builds parse GCC/Clang style lines: `<file>:<line>:<col>: <severity>: <mess
 | Method & path | Body | Response |
 |---|---|---|
 | `GET /api/ports` | | `[{"path": "/dev/cu.usbserial-130", "likely": true}]` (`likely` = matches a profile's `usb_port_glob`) |
+| `GET /api/devices` | | Each port plus `usb` (`{vid, pid, vendor, product, serial, adapter}` or null), `info` (the last identify result or null), `busy`, `monitor`. Used by the IDE's Devices dialog. |
+| `POST /api/devices/identify` | `{"port"?, "listenMs"?}` | Runs `esptool flash_id`, which resets the board, then reads its boot log for `listenMs` (default 3500). Returns `{ok, port, chip, revision, features, crystal, mac, flashSize, running}`. `running` is `{kind:"e32", boardName, boardId, app}`, `{kind:"console", boardId}` or `{kind:"unknown", lines}`. Closes and reopens an open monitor. Returns `{ok:false, error}` when the chip doesn't answer. |
 | `POST /api/flash` | `{"project", "board"?, "port"?}` | Builds for ESP32 if needed, then uploads with the profile's `upload_speed`. Waits; returns `{"ok", "durationMs", "port"}`. Streams `flash.log`. Closes the serial monitor on that port first and reopens it after. |
 | `POST /api/flash/console` | `{"port"?}` | Restores the retro console firmware: runs `hal/esp32/restore_console.sh --port <port>` (also `PORT=<port>` in env), which runs `retro/retro_bt/build.sh upload` (read-only use). Same response/events as `/api/flash`. |
 | `POST /api/serial/open` | `{"port"?, "baud"?: 115200}` | `{"ok": true, "port"}`. Output arrives as `serial.data` events. |

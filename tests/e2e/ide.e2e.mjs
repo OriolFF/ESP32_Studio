@@ -22,6 +22,8 @@ fs.mkdirSync(work, { recursive: true });
 // Skip .e32/ (chat session ids): resuming the user's own chat in the copy would mix the two.
 fs.cpSync(path.join(root, 'examples'), path.join(work, 'examples'), { recursive: true, filter: (s) => !s.split(path.sep).includes('.e32') });
 fs.mkdirSync(path.join(work, 'projects'));
+fs.mkdirSync(path.join(work, 'dev'));
+for (const n of ['tty.fake-a', 'tty.fake-b']) fs.writeFileSync(path.join(work, 'dev', n), '');
 const MAIN = path.join(work, 'examples', 'hello', 'main.cpp');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -32,7 +34,12 @@ const check = (name, ok, detail = '') => { results.push({ name, ok: !!ok }); con
 const port = 5300 + Math.floor(Math.random() * 500);
 const server = spawn(process.execPath, [path.join(root, 'server', 'index.mjs')], {
   env: { ...process.env, E32_PORT: String(port), E32_EXAMPLES_DIR: path.join(work, 'examples'),
-    E32_PROJECTS_DIR: path.join(work, 'projects'), E32_CACHE_DIR: path.join(work, 'cache') },
+    E32_PROJECTS_DIR: path.join(work, 'projects'), E32_CACHE_DIR: path.join(work, 'cache'),
+    // Two fake boards and fake tools: the test never touches a real USB port.
+    E32_SERIAL_GLOB: path.join(work, 'dev', 'tty.fake-*'),
+    E32_SERIAL_HELPER: path.join(root, 'tests/server/fixtures/fake_serial_helper.mjs'),
+    E32_ESPTOOL: path.join(root, 'tests/server/fixtures/fake_esptool.mjs'),
+    E32_FAKE_BOOT: '[e32] Freenove FNK0114S (fnk0114s), app "starfall", 480x320, E32 API 1' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let serverLog = '';
@@ -153,6 +160,22 @@ try {
     void nDone;
     await shot('e2e-4-followup.png');
   }
+  // ---- devices: two boards plugged in, none picked yet -> Upload asks which one first
+  await ev(`localStorage.removeItem('e32.port')`);
+  await ev(`document.querySelector('#btn-devices').click()`);
+  check('Devices dialog lists both boards', await waitFor(`document.querySelectorAll('.modal .device').length === 2`, 5000));
+  await ev(`document.querySelector('.modal .device:nth-child(2) button').click()`);
+  check('Identify shows chip and running app', await waitFor(`/ESP32-D0WD-V3/.test(document.querySelector('.modal .device:nth-child(2)').innerText) && /starfall/.test(document.querySelector('.modal .device:nth-child(2)').innerText)`, 15000));
+  await shot('e2e-devices.png');
+  await ev(`document.querySelector('.modal .device:nth-child(2) input').click()`);
+  await ev(`[...document.querySelectorAll('.modal .actions button')].find(b=>b.textContent==='Use this device').click()`);
+  check('picked device is used and remembered', await waitFor(`/tty\.fake-b/.test(document.querySelector('#device-label').textContent) && /fake-b/.test(localStorage.getItem('e32.port'))`, 5000),
+    await ev(`document.querySelector('#device-label').textContent`));
+  await ev(`localStorage.removeItem('e32.port')`);
+  await ev(`document.querySelector('#btn-upload').click()`);
+  check('Upload asks which device when several are connected', await waitFor(`document.querySelector('.modal h2')?.textContent === 'Connected devices'`, 5000));
+  await ev(`[...document.querySelectorAll('.modal .actions button')].find(b=>b.textContent==='Cancel').click()`);
+  check('cancelling the device choice cancels the upload', await waitFor(`!document.querySelector('.modal')`, 3000) && !(await ev(`document.querySelector('#btn-upload').disabled`)));
   check('no page exceptions or dialogs', logs.length === 0, logs.join(' | ').slice(0, 300));
 } catch (e) {
   check('e2e script ran without throwing', false, e.stack);

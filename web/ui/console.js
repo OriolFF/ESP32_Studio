@@ -32,7 +32,7 @@ export function createConsole(el, { onLocation, serial }) {
   const body = h('div', { class: 'console-body', role: 'log' });
 
   // Serial bar
-  const portSel = h('select', { class: 'small', 'aria-label': 'Serial port' });
+  const portSel = h('select', { class: 'small', 'aria-label': 'Serial port', onchange: () => serial.portChanged?.(portSel.value) });
   const baudSel = h('select', { class: 'small', 'aria-label': 'Baud' },
     ...[115200, 230400, 460800, 921600, 9600, 57600].map((b) => h('option', { value: b }, String(b))));
   const openBtn = h('button', { class: 'small', onclick: () => serial.open(portSel.value, +baudSel.value) }, 'Open monitor');

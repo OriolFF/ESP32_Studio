@@ -12,6 +12,7 @@
 //   E32_RESTORE_CONSOLE_SCRIPT  default <root>/hal/esp32/restore_console.sh
 //   E32_SDCARD_SCRIPT           default <root>/../retro/tools/sdcard.py
 //   E32_SERIAL_HELPER           default <root>/server/serial_helper.py
+//   E32_ESPTOOL                 esptool for Devices > Identify (default: newest from arduino-cli, else esptool.py)
 //   E32_SERIAL_GLOB             comma-separated port globs replacing the defaults (/dev/cu.usbserial-* ...)
 //   E32_CHAT_MODULE             default <root>/server/chat/index.mjs
 //   E32_CLAUDE_BIN              claude binary for the chat module (default "claude")
@@ -50,6 +51,7 @@ export async function createServer(opts = {}) {
     restoreConsole: path.resolve(env.E32_RESTORE_CONSOLE_SCRIPT || path.join(root, 'hal/esp32/restore_console.sh')),
     sdcard: path.resolve(env.E32_SDCARD_SCRIPT || path.join(root, '..', 'retro', 'tools', 'sdcard.py')),
     serialHelper: path.resolve(env.E32_SERIAL_HELPER || path.join(HERE, 'serial_helper.py')),
+    esptool: env.E32_ESPTOOL || null, // null = find the one arduino-cli installed (server/devices.mjs)
     portGlobs: env.E32_SERIAL_GLOB ? env.E32_SERIAL_GLOB.split(',').map((s) => s.trim()).filter(Boolean) : null,
     chatModule: path.resolve(env.E32_CHAT_MODULE || path.join(root, 'server/chat/index.mjs')),
     claudeBin: env.E32_CLAUDE_BIN || 'claude',
@@ -79,7 +81,7 @@ export async function createServer(opts = {}) {
   });
   const hardware = new Hardware({
     root, boards, projects, builder, emit, env, portGlobs: cfg.portGlobs,
-    scripts: { restoreConsole: cfg.restoreConsole, sdcard: cfg.sdcard, serialHelper: cfg.serialHelper },
+    scripts: { restoreConsole: cfg.restoreConsole, sdcard: cfg.sdcard, serialHelper: cfg.serialHelper, esptool: cfg.esptool },
   });
 
   // ---------------- chat (optional module) ----------------
@@ -236,6 +238,8 @@ export async function createServer(opts = {}) {
 
     // ---- board connection ----
     if (route('GET', 'ports')) return json(200, hardware.listPorts());
+    if (route('GET', 'devices')) return json(200, hardware.listDevices());
+    if (route('POST', 'devices', 'identify')) return json(200, await hardware.identify(await readJson(req)));
     if (route('POST', 'flash')) {
       const body = await readJson(req);
       if (typeof body.project !== 'string') throw badRequest('project is required');

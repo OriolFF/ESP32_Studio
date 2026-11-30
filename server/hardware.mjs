@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { globSimple, globToRegExp, lineSplitter, noPort, busy, badRequest, toolMissing, stripAnsi } from './util.mjs';
 import { buildError } from './builds.mjs';
+import { readUsbInfo, findEsptool, parseEsptool, parseBootLog } from './devices.mjs';
 
 /** Spawn a helper by extension: .mjs/.js with node, .py with python3, .sh with bash, else directly. */
 export function spawnTool(file, args, opts) {
@@ -53,6 +54,8 @@ export class Hardware {
     this.flashing = new Set(); // ports
     this.children = new Set();
     this.nextFlashId = 1;
+    this.identified = new Map(); // port -> last identify() result (dropped when the port goes away)
+    this.usbInfo = readUsbInfo;  // replaceable in tests
   }
 
   candidateGlobs() {
@@ -71,7 +74,70 @@ export class Hardware {
         out.push({ path: p, likely: likelyRes.some((l) => path.dirname(p) === l.dir && l.re.test(path.basename(p))) });
       }
     }
-    return out.sort((a, b) => (b.likely - a.likely) || a.path.localeCompare(b.path));
+    out.sort((a, b) => (b.likely - a.likely) || a.path.localeCompare(b.path));
+    return out;
+  }
+
+  /** listPorts() plus the USB adapter behind each port and the last identify() result. */
+  listDevices() {
+    const ports = this.listPorts();
+    for (const p of this.identified.keys()) if (!ports.some((x) => x.path === p)) this.identified.delete(p);
+    let usb = new Map();
+    try { usb = this.usbInfo(ports.map((p) => p.path)); } catch {}
+    return ports.map((p) => ({
+      ...p, usb: usb.get(p.path) || null, info: this.identified.get(p.path) || null,
+      busy: this.flashing.has(p.path), monitor: this.serials.has(p.path),
+    }));
+  }
+
+  /**
+   * Ask the chip on a port what it is (esptool flash_id), then reset it and read its boot log
+   * for a few seconds to see what firmware runs. Resets the board; the app restarts.
+   */
+  async identify({ port, listenMs = 3500 } = {}) {
+    listenMs = Number(listenMs);
+    if (!Number.isFinite(listenMs) || listenMs < 100 || listenMs > 15_000) throw badRequest('listenMs must be 100..15000');
+    port = this.resolvePort(port);
+    if (this.flashing.has(port)) throw busy(`busy: ${port}`);
+    const monitor = this.serials.get(port);
+    const reopenBaud = monitor ? monitor.baud : null;
+    if (monitor) await this._killSerial(port, 'identify');
+    this.flashing.add(port);
+    const t0 = Date.now();
+    try {
+      const esptool = this.scripts.esptool || findEsptool(this.env);
+      const r = await runTool(esptool, ['--port', port, '--after', 'hard_reset', 'flash_id'], {
+        env: this.env, cwd: this.root, timeoutMs: 30_000, registry: this.children,
+      });
+      const chip = parseEsptool(r.output);
+      if (r.code !== 0 || !chip.chip) {
+        const why = r.tail.filter((l) => /error|could not|not found|failed|busy/i.test(l)).pop() || r.tail.at(-1) || `esptool exited ${r.code}`;
+        return { ok: false, port, error: why, durationMs: Date.now() - t0 };
+      }
+      const boot = await this._listen(port, 115200, listenMs);
+      const res = { ok: true, port, ...chip, running: parseBootLog(boot), at: new Date().toISOString(), durationMs: Date.now() - t0 };
+      this.identified.set(port, strip(res));
+      return res;
+    } finally {
+      this.flashing.delete(port);
+      if (reopenBaud) try { this.openSerial({ port, baud: reopenBaud }); } catch {}
+    }
+  }
+
+  /** Read a port for ms milliseconds with the serial helper; resolves the text (never rejects). */
+  _listen(port, baud, ms) {
+    return new Promise((resolve) => {
+      let text = '';
+      let child;
+      try { child = spawnTool(this.scripts.serialHelper, [port, String(baud)], { env: this.env, stdio: ['pipe', 'pipe', 'ignore'] }); } catch { resolve(''); return; }
+      this.children.add(child);
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (d) => { text += d; });
+      child.stdin.on('error', () => {});
+      const t = setTimeout(() => { try { child.stdin.end(); child.kill('SIGTERM'); } catch {} }, ms);
+      child.on('error', () => {});
+      child.on('close', () => { clearTimeout(t); this.children.delete(child); resolve(text); });
+    });
   }
 
   /** Validate a requested port (must be a detected one) or pick the default. */

@@ -307,9 +307,12 @@ shell inside a project folder, `npm run build:wasm` checks that the code compile
 
 Plug the board in by USB. It shows up as `/dev/cu.usbserial-*`, `/dev/cu.wchusbserial*`,
 `/dev/cu.SLAB_USBtoUART*` or `/dev/cu.usbmodem*`.
+The name can change when you replug it; the IDE picks up the new one. With several boards
+plugged in, Upload asks which one to use until you pick one in **🔌 Device**.
 
 | Button | What it does |
 |---|---|
+| **🔌 Device** | Lists the connected boards with their USB adapter. **Identify** shows the chip, flash size, MAC and the app it runs (it resets the board). Pick the one Upload, Restore console, Copy to SD and the serial monitor use |
 | **Build for board** | Compiles the app for the board and shows flash and RAM use |
 | **Upload** | Builds and flashes it (about 50 s on the FNK0114S) |
 | Console → **Serial** | Serial monitor (115200 baud). It closes during uploads and reopens after |
