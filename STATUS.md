@@ -11,6 +11,7 @@ Last updated 2026-11-29.
 | 4 IDE | done | `tests/web` 19/19; E2E: edit in Monaco -> new frame in ~510 ms |
 | 5 Claude chat | done | `tests/chat` 12/12; E2E: "make the ball red and twice as fast" edits main.cpp, IDE + emulator update, follow-up resumes the same session |
 | 6 Examples, boards, polish | done | examples arcade, ui_demo + starfall (the README tutorial game; `tests/examples` 5/5); CYD, ODROID-GO, M5Stack Core, T-Display-S3 profiles build + run in the emulator (`tests/boards`); README checked from a clean clone; README screenshots from `npm run docs:screenshots` |
+| 7 Linux boards (Arduino UNO Q) | done, not on hardware | `hal/linux` (SDL2) + `boards/uno-q.json`: probe, hello and ui_demo give the same pixels as the emulator after 60 frames; all five examples built and started on arm64 Debian 13 (gcc 14, SDL2 2.32, X11) over SSH in Docker, about 2 s per upload; upload/monitor/identify through the API (`tests/linux`, `tests/server/linux.test.mjs`) |
 
 Totals (2026-11-29): `npm test` 115 pass, 0 fail (ESP32 board builds skipped without `E32_TEST_ESP32=1`); `npm run test:e2e` 19/19 (headless Chrome).
 
@@ -23,6 +24,9 @@ Totals (2026-11-29): `npm test` 115 pass, 0 fail (ESP32 board builds skipped wit
 runtime JS API, chat module, chat panel, shared HAL code).
 
 ## Needs a human
+- Arduino UNO Q: run an app on the real board with a monitor. Check that SDL opens the display
+  (desktop session or KMS/DRM), the frame rate (`E32_FPS_LOG=1`), sound, a pad, and that the board
+  appears on adb over USB. Then set `"verified": true` in `boards/uno-q.json`.
 - FNK0114S: look at the screen (hello, touch_paint) and check that touch lands under the finger.
   Serial confirms they run at 60 fps, not what the picture looks like.
 - Audio (DAC) has never been heard: no speaker was attached.

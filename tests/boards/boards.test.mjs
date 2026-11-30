@@ -1,5 +1,5 @@
-// Board profiles (boards/*.json): every profile validates, generates a compilable e32_board.h,
-// and runs in the emulator at its own resolution. With E32_TEST_ESP32=1 every profile is also
+// Board profiles (boards/*.json): every profile validates and runs in the emulator at its own
+// resolution; every ESP32 profile generates a compilable e32_board.h (Linux profiles: tests/linux). With E32_TEST_ESP32=1 every profile is also
 // built for its FQBN with arduino-cli (slow: minutes per board on a cold cache; build dirs are
 // kept in .e32-cache/esp32/hello-<id>). Nothing is uploaded.
 //
@@ -26,11 +26,13 @@ const ESP32 = process.env.E32_TEST_ESP32 === '1';
 
 const files = fs.readdirSync(BOARDS).filter((f) => f.endsWith('.json') && f !== 'schema.json').sort();
 const profiles = files.map((f) => ({ file: path.join(BOARDS, f), p: JSON.parse(fs.readFileSync(path.join(BOARDS, f), 'utf8')) }));
+const isEsp32 = (p) => (p.target || 'esp32') === 'esp32';
+const esp32Profiles = profiles.filter(({ p }) => isEsp32(p));
 // Boards added in Phase 6. Each one must exist (see STATUS.md) and be marked unverified.
 const NEW_BOARDS = ['cyd-2432s028', 'odroid-go', 'm5stack-core', 't-display-s3'];
 // Expected logical resolution per profile (what e32_screen_w/h must return).
 const EXPECTED = {
-  fnk0114s: [480, 320], 'cyd-2432s028': [320, 240], 'odroid-go': [320, 240], 'm5stack-core': [320, 240], 't-display-s3': [320, 170],
+  fnk0114s: [480, 320], 'uno-q': [480, 320], 'cyd-2432s028': [320, 240], 'odroid-go': [320, 240], 'm5stack-core': [320, 240], 't-display-s3': [320, 170],
 };
 
 // ---- (1) validation ---------------------------------------------------------------------
@@ -69,6 +71,13 @@ for (const { file, p } of profiles) {
       for (const k of ['d0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'wr', 'dc', 'cs']) assert.ok(Number.isInteger(d.pins[k]), `pins.${k}`);
     }
     if (p.psram) assert.ok(p.psram_bytes > 0);
+    assert.ok(Array.isArray(p.notes) && p.notes.length > 0, 'notes cite the sources');
+    if (!isEsp32(p)) {
+      assert.equal(p.target, 'linux');
+      assert.equal(p.input.bluepad32, false, 'Linux boards take pads through SDL (input.gamepads)');
+      assert.equal(p.sd, null, 'Linux boards keep files in the filesystem (storage), not on an SD card');
+      return;
+    }
     if (p.input.bluepad32) assert.match(p.arduino_fqbn, /^esp32-bluepad32:/, 'Bluepad32 needs the esp32-bluepad32 core');
     if (p.mcu !== 'esp32') assert.equal(p.input.bluepad32, false, 'the HAL uses Bluepad32 on classic ESP32 only');
     if (p.input.known_pads) assert.ok((p.link_flags || []).includes('-Wl,--wrap=uni_bt_sdp_query_start'), 'known_pads needs the SDP wrap');
@@ -82,9 +91,9 @@ for (const { file, p } of profiles) {
       assert.ok(a.adc.min <= a.adc.max && a.adc.min >= 0 && a.adc.max <= 4095, `${a.button} adc range`);
       for (const b of adc) if (a !== b && a.pin === b.pin) assert.ok(a.adc.max < b.adc.min || b.adc.max < a.adc.min, `${a.button}/${b.button} overlap`);
     }
-    assert.ok(Array.isArray(p.notes) && p.notes.length > 0, 'notes cite the sources');
   });
 
+  if (!isEsp32(p)) continue;
   test(`${id}: generated e32_board.h compiles (host C++)`, () => {
     const dir = fs.mkdtempSync(path.join(TMP, `h-${id}-`));
     fs.writeFileSync(path.join(dir, 'e32_board.h'), generateBoardHeader(p, { appName: 'probe' }));
@@ -166,10 +175,10 @@ for (const { file, p } of profiles) {
     assert.ok(line.startsWith(`probe ${id} ${p.name} ${W}x${H} `), line);
     const caps = Object.fromEntries([...line.matchAll(/(\w+)=(\d)/g)].map((m) => [m[1], m[2] === '1']));
     assert.equal(caps.touch, !!p.touch, 'touch');
-    assert.equal(caps.pad, !!p.input.bluepad32, 'pad');
+    assert.equal(caps.pad, !!(p.input.bluepad32 || p.input.gamepads), 'pad');
     assert.equal(caps.buttons, p.buttons.length > 0, 'buttons');
     assert.equal(caps.audio, !!p.audio, 'audio');
-    assert.equal(caps.storage, !!p.sd, 'storage');
+    assert.equal(caps.storage, !!(p.sd || p.storage), 'storage');
     assert.equal(caps.psram, !!p.psram, 'psram');
     assert.equal(core.W, W);
     assert.equal(core.H, H);
@@ -183,7 +192,7 @@ for (const { file, p } of profiles) {
     assert.deepEqual(core.pixel(1, 1), [0, 0, 0]);
     // app_init's present already sent the black screen: only the bands with markers go out
     assert.ok(core.last.bytesSent > 0 && core.last.bytesSent < W * H * 2 && core.last.bytesSent % (W * 2) === 0, `bytes ${core.last.bytesSent}`);
-    assert.ok(core.last.spiMs > 0, 'the profile gives a bus speed estimate');
+    if (p.display.bus !== 'video') assert.ok(core.last.spiMs > 0, 'the profile gives a bus speed estimate');
     core.frame(16);
     assert.equal(core.last.bytesSent, 0, 'unchanged frame: every band skipped');
   });
@@ -212,7 +221,7 @@ let haveCli = true;
 try { execFileSync('arduino-cli', ['version'], { stdio: 'ignore' }); } catch { haveCli = false; }
 const TIMEOUT = 30 * 60 * 1000;
 
-for (const { file, p } of profiles) {
+for (const { file, p } of esp32Profiles) {
   const skip = !ESP32 ? 'set E32_TEST_ESP32=1 (slow)' : !haveCli ? 'arduino-cli not installed' : false;
   test(`${p.id}: examples/hello builds for ${p.arduino_fqbn.split(':').slice(0, 3).join(':')}`, { skip, timeout: TIMEOUT }, () => {
     const buildDir = path.join(ROOT, '.e32-cache', 'esp32', `hello-${p.id}`);

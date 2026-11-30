@@ -9,6 +9,11 @@
 //   E32_CACHE_DIR               build cache + settings (default <root>/.e32-cache)
 //   E32_WASM_BUILD_SCRIPT       default <root>/hal/wasm/build_app.mjs
 //   E32_ESP32_BUILD_SCRIPT      default <root>/hal/esp32/build_app.mjs
+//   E32_LINUX_BUILD_SCRIPT      default <root>/hal/linux/build_app.mjs (boards with "target": "linux")
+//   E32_LINUX_HOSTS             comma-separated user@host of Linux boards (UNO Q) to offer as ssh: devices
+//   E32_SSH, E32_SSH_OPTS       ssh binary / extra options for ssh: devices (hal/linux/remote.mjs)
+//   E32_ADB                     adb binary for adb: devices (default: PATH, then the Android SDK)
+//   E32_ADB_DISCOVERY           0 = don't look for Linux boards on adb (tests)
 //   E32_RESTORE_CONSOLE_SCRIPT  default <root>/hal/esp32/restore_console.sh
 //   E32_SDCARD_SCRIPT           default <root>/../retro/tools/sdcard.py
 //   E32_SERIAL_HELPER           default <root>/server/serial_helper.py
@@ -48,6 +53,7 @@ export async function createServer(opts = {}) {
     cacheDir: path.resolve(opts.cacheDir || env.E32_CACHE_DIR || path.join(root, '.e32-cache')),
     wasmScript: path.resolve(env.E32_WASM_BUILD_SCRIPT || path.join(root, 'hal/wasm/build_app.mjs')),
     esp32Script: path.resolve(env.E32_ESP32_BUILD_SCRIPT || path.join(root, 'hal/esp32/build_app.mjs')),
+    linuxScript: path.resolve(env.E32_LINUX_BUILD_SCRIPT || path.join(root, 'hal/linux/build_app.mjs')),
     restoreConsole: path.resolve(env.E32_RESTORE_CONSOLE_SCRIPT || path.join(root, 'hal/esp32/restore_console.sh')),
     sdcard: path.resolve(env.E32_SDCARD_SCRIPT || path.join(root, '..', 'retro', 'tools', 'sdcard.py')),
     serialHelper: path.resolve(env.E32_SERIAL_HELPER || path.join(HERE, 'serial_helper.py')),
@@ -77,7 +83,7 @@ export async function createServer(opts = {}) {
   const projects = new Projects({ examplesDir: cfg.examplesDir, projectsDir: cfg.projectsDir, defaultBoard: () => settings.board });
   const builder = new Builder({
     root, cacheDir: cfg.cacheDir, projects, boards, emit, env,
-    scripts: { wasm: cfg.wasmScript, esp32: cfg.esp32Script },
+    scripts: { wasm: cfg.wasmScript, esp32: cfg.esp32Script, linux: cfg.linuxScript },
   });
   const hardware = new Hardware({
     root, boards, projects, builder, emit, env, portGlobs: cfg.portGlobs,

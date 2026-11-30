@@ -1,11 +1,18 @@
 // Board connection: serial port detection, serial monitor (via serial_helper.py), flashing,
 // restoring the console firmware, and the SD card tool.
+//
+// Linux boards (Arduino UNO Q) are devices too, listed next to the serial ports with names
+// ssh:user@host and adb:<serial> (hal/linux/remote.mjs). For them Upload builds and starts the
+// app on the board, the monitor follows the app's log, and Identify asks the board over the same
+// connection. Restore console and the SD tool are ESP32 only.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { globSimple, globToRegExp, lineSplitter, noPort, busy, badRequest, toolMissing, stripAnsi } from './util.mjs';
 import { buildError } from './builds.mjs';
 import { readUsbInfo, findEsptool, parseEsptool, parseBootLog } from './devices.mjs';
+import { isLinuxDevice, parseDevice, followArgs, exec as remoteExec, listAdbLinux, listSshHosts } from '../hal/linux/remote.mjs';
+import { REMOTE } from '../hal/linux/build_app.mjs';
 
 /** Spawn a helper by extension: .mjs/.js with node, .py with python3, .sh with bash, else directly. */
 export function spawnTool(file, args, opts) {
@@ -56,6 +63,17 @@ export class Hardware {
     this.nextFlashId = 1;
     this.identified = new Map(); // port -> last identify() result (dropped when the port goes away)
     this.usbInfo = readUsbInfo;  // replaceable in tests
+    this.linuxDevices = () => this._linuxDevices(); // replaceable in tests
+  }
+
+  /** ssh:/adb: devices for Linux board profiles (none when there is no such profile). */
+  _linuxDevices() {
+    const profiles = [];
+    for (const id of this.boards.ids()) { try { const b = this.boards.get(id); if (b.target === 'linux') profiles.push(b); } catch {} }
+    const env = this.env || process.env;
+    const out = listSshHosts(profiles, env);
+    if (profiles.length && env.E32_ADB_DISCOVERY !== '0') { try { out.push(...listAdbLinux(env)); } catch {} }
+    return out;
   }
 
   candidateGlobs() {
@@ -75,7 +93,10 @@ export class Hardware {
       }
     }
     out.sort((a, b) => (b.likely - a.likely) || a.path.localeCompare(b.path));
-    return out;
+    // Linux boards go first when there are any: they are only listed when configured or found.
+    let linux = [];
+    try { linux = this.linuxDevices().filter((d) => !seen.has(d)).map((d) => ({ path: d, likely: true, linux: true })); } catch {}
+    return [...linux, ...out];
   }
 
   /** listPorts() plus the USB adapter behind each port and the last identify() result. */
@@ -84,8 +105,12 @@ export class Hardware {
     for (const p of this.identified.keys()) if (!ports.some((x) => x.path === p)) this.identified.delete(p);
     let usb = new Map();
     try { usb = this.usbInfo(ports.map((p) => p.path)); } catch {}
+    const linuxUsb = (p) => {
+      const d = parseDevice(p);
+      return d.kind === 'ssh' ? { adapter: 'Linux board over SSH (network)' } : { adapter: 'Linux board over adb (USB)', serial: d.serial };
+    };
     return ports.map((p) => ({
-      ...p, usb: usb.get(p.path) || null, info: this.identified.get(p.path) || null,
+      ...p, usb: (p.linux ? linuxUsb(p.path) : usb.get(p.path)) || null, info: this.identified.get(p.path) || null,
       busy: this.flashing.has(p.path), monitor: this.serials.has(p.path),
     }));
   }
@@ -99,6 +124,7 @@ export class Hardware {
     if (!Number.isFinite(listenMs) || listenMs < 100 || listenMs > 15_000) throw badRequest('listenMs must be 100..15000');
     port = this.resolvePort(port);
     if (this.flashing.has(port)) throw busy(`busy: ${port}`);
+    if (isLinuxDevice(port)) return this._identifyLinux(port);
     const monitor = this.serials.get(port);
     const reopenBaud = monitor ? monitor.baud : null;
     if (monitor) await this._killSerial(port, 'identify');
@@ -122,6 +148,35 @@ export class Hardware {
       this.flashing.delete(port);
       if (reopenBaud) try { this.openSerial({ port, baud: reopenBaud }); } catch {}
     }
+  }
+
+  /** Identify a Linux board: what it is, whether it can build apps, which e32 app runs. Doesn't restart anything. */
+  async _identifyLinux(port) {
+    const t0 = Date.now();
+    const r = await remoteExec(port, REMOTE.identify, { env: this.env, timeoutMs: 20_000, registry: this.children });
+    const kv = {};
+    const missing = [];
+    for (const line of r.output.split('\n')) {
+      const m = /^(\w+)=(.*)$/.exec(line.trim());
+      if (!m) continue;
+      if (m[1] === 'missing') missing.push(m[2]); else kv[m[1]] = m[2];
+    }
+    if (r.code !== 0 || !kv.kernel) {
+      const why = r.output.trim().split('\n').filter(Boolean).pop() || `exit ${r.code}`;
+      return { ok: false, port, error: why, durationMs: Date.now() - t0 };
+    }
+    const boot = kv.boot ? parseBootLog(kv.boot) : null;
+    const running = kv.app
+      ? (boot && boot.kind === 'e32' ? boot : { kind: 'e32', app: kv.app, boardName: kv.model || 'Linux board', boardId: null })
+      : { kind: 'unknown', lines: ['no esp32_dev app running'] };
+    const res = {
+      ok: true, port, chip: kv.model || 'Linux board', os: kv.os || null, kernel: kv.kernel, user: kv.user || null,
+      memory: kv.mem ? Number(kv.mem) * 1024 : null, missing, running,
+      ...(missing.length ? { error: `can't build apps yet, missing ${missing.join(', ')}: on the board run sudo apt install build-essential libsdl2-dev` } : {}),
+      at: new Date().toISOString(), durationMs: Date.now() - t0,
+    };
+    this.identified.set(port, strip(res));
+    return res;
   }
 
   /** Read a port for ms milliseconds with the serial helper; resolves the text (never rejects). */
@@ -164,8 +219,16 @@ export class Hardware {
       if (cur.baud === baud) return { ok: true, port };
       this._killSerial(port, 'reopen');
     }
-    const helper = this.scripts.serialHelper;
-    const child = spawnTool(helper, [port, String(baud)], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let child;
+    if (isLinuxDevice(port)) {
+      // A Linux board's "serial" output is the running app's log (baud is ignored).
+      const [cmd, args] = followArgs(port, REMOTE.log, this.env);
+      child = spawn(cmd, args, { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      // If something else still holds the pipes after ssh/adb exits, don't wait for them to close.
+      child.on('exit', () => setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, 500));
+    } else {
+      child = spawnTool(this.scripts.serialHelper, [port, String(baud)], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    }
     const s = { child, baud, decoder: new TextDecoder('utf-8'), closing: false, reason: null, stderr: '' };
     this.serials.set(port, s);
     child.stdout.on('data', (buf) => {
@@ -256,9 +319,16 @@ export class Hardware {
   async flash({ project, board, port }) {
     const p = this.projects.get(project);
     board = board || this.projects.boardOf(p.name);
-    this.boards.get(board);
-    if (!fs.existsSync(this.builder.scripts.esp32)) throw toolMissing(`ESP32 build script not found: ${this.builder.scripts.esp32}`);
+    const profile = this.boards.get(board);
+    const linux = profile.target === 'linux';
+    const script = this.builder.boardScript(board);
+    if (!fs.existsSync(script)) throw toolMissing(`${linux ? 'Linux' : 'ESP32'} build script not found: ${script}`);
     port = this.resolvePort(port);
+    if (linux !== isLinuxDevice(port)) {
+      throw badRequest(linux
+        ? `${profile.name} is a Linux board: pick its ssh: or adb: device, not ${port}`
+        : `${port} is a Linux board; the IDE board is ${profile.name}. Switch the board to a Linux one (e.g. uno-q) to upload there`);
+    }
     return this._withPort(port, p.name, (log) => this.builder.lockEsp32(p.name, async () => {
       const r = await this.builder.runEsp32Script({ project: p.name, board, upload: true, port, onLine: log });
       const ok = r.code === 0 && (r.json ? r.json.ok !== false : true);
@@ -273,6 +343,7 @@ export class Hardware {
     const script = this.scripts.restoreConsole;
     if (!fs.existsSync(script)) throw toolMissing(`restore console script not found: ${script}`);
     port = this.resolvePort(port);
+    if (isLinuxDevice(port)) throw badRequest('restore console is for the FNK0114S (ESP32), not Linux boards');
     return this._withPort(port, null, async (log) => {
       const r = await runTool(script, ['--port', port], {
         env: { ...this.env, PORT: port }, cwd: this.root, onLine: log, timeoutMs: 20 * 60_000, registry: this.children,
@@ -298,6 +369,7 @@ export class Hardware {
       }
     }
     port = this.resolvePort(port);
+    if (isLinuxDevice(port)) throw badRequest('the SD tool is for ESP32 boards; on a Linux board e32_file_* uses ~/.local/share/e32/<app>');
     if (this.flashing.has(port)) throw busy(`flashing ${port}`);
     // sdcard.py needs the port to itself.
     const monitor = this.serials.get(port);

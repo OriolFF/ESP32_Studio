@@ -67,7 +67,7 @@ When `autoBuild` is on, any change to a source file (`.c .cpp .h .hpp`) of a pro
 
 | Method & path | Response |
 |---|---|
-| `GET /api/boards` | `[{"id", "name", "verified", "display": {"width", "height"}}]` |
+| `GET /api/boards` | `[{"id", "name", "target", "verified", "display": {"width", "height"}}]` (`target`: `esp32` or `linux`) |
 | `GET /api/boards/:id` | the full profile JSON (`boards/<id>.json`, see `boards/schema.json`) |
 
 ## Builds
@@ -88,6 +88,8 @@ On a compile error `ok` is false (HTTP 200), `wasmUrl` is absent and the last go
 the project, else the path as reported.
 
 ### `POST /api/build/esp32`
+The board build. For a profile with `"target": "linux"` (Arduino UNO Q) it runs the Linux build
+script instead: a native compile check here with SDL2 (cache dir `linux/<project>/<board>`).
 Body `{"project", "board"?}`. Same response shape without `wasmUrl`, plus
 `"size": {"flash": <bytes>, "flashMax": <bytes>, "ram": <bytes>, "ramMax": <bytes>}` when known.
 Output goes to a per-(project, board) build dir so rebuilds are incremental.
@@ -111,6 +113,16 @@ Both builds parse GCC/Clang style lines: `<file>:<line>:<col>: <severity>: <mess
 | `GET /api/sd/ls?port=` | | `{"ok", "output"}` |
 
 `port` defaults to the first `/dev/cu.usbserial-*`; `400 NO_PORT` if there is none.
+
+**Linux boards** (profiles with `"target": "linux"`, e.g. the Arduino UNO Q) are listed by the same
+routes, first, as `ssh:user@host` (from `E32_LINUX_HOSTS` and the profiles' `linux.ssh_host`) and
+`adb:<serial>` (Linux devices on adb; Android devices are skipped), with `"linux": true`. For them:
+`/api/flash` runs the Linux build script with `--upload` (sends the sources, builds on the board,
+restarts the app); the serial routes follow the app's log, `~/e32/app.log` (baud ignored, writes
+go nowhere); identify runs a shell script over the same connection and returns `{ok, port, chip
+(the board model), os, kernel, user, memory, missing (build tools not installed), running}`
+without restarting anything. `/api/flash/console` and `/api/sd/*` answer 400. Uploading an ESP32
+board to a Linux device, or the reverse, answers 400.
 
 ## Claude chat
 
@@ -180,9 +192,23 @@ node hal/esp32/build_app.mjs --project <dir> --board <boards/x.json> --build-dir
 - Same stderr/exit-code/`--json` conventions; `--json` adds `"size"` as in `POST /api/build/esp32`.
 - `--define E32_FPS_LOG` makes the HAL print fps / render time / free heap once per second.
 
+### Linux build script (owned by `hal/linux`, called by the server for `"target": "linux"`)
+```
+node hal/linux/build_app.mjs --project <dir> --board <boards/x.json> --build-dir <dir> [--upload --port ssh:user@host|adb:<serial>] [--json] [--define NAME[=V]]...
+```
+- Stages `e32.h`, `hal/common`, `hal/linux/src`, a generated `e32_board.h` and the project in
+  `<build-dir>/stage` with a generated Makefile (incremental, `-MMD`).
+- Without `--upload`: `make` here with the host compiler and `sdl2-config`; the program is
+  `<build-dir>/out/app`. With `--upload`: tars the stage to the board, syncs it into
+  `~/e32/apps/<app>/src` (only changed files, so `make` stays incremental), builds there, stops
+  the app in `~/e32/app.pid` and starts the new one with its output in `~/e32/app.log`.
+- Compiler paths are rewritten to the project / `hal/` paths. Same stderr/exit-code/`--json`
+  conventions as the ESP32 script (no `size`; `outputs` is the board path after an upload).
+
 ### Shared HAL code
 `hal/common/` (draw list + band renderer `e32_render.c`, the e32.h drawing functions, the 6x8
-font) is compiled into BOTH backends, so the emulator and the board draw identical pixels.
+font) is compiled into every backend (wasm, ESP32, Linux), so the emulator and the boards draw
+identical pixels.
 Macro names starting with `E32_BOARD_`, `E32_SCREEN_`, `E32_DISPLAY_`, `E32_TOUCH_` and
 `E32_TARGET_` are reserved for the build (apps and HAL headers must not define them).
 

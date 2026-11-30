@@ -30,8 +30,11 @@ export function boardVars(board) {
   const psram = !!board.psram;
 
   const input = [];
-  if (board.touch) input.push(`${board.touch.type || 'touch'} touch panel (e32_touch)`);
+  if (board.touch) input.push(board.touch.type === 'pointer' ? 'the mouse or a touch screen (e32_touch)' : `${board.touch.type || 'touch'} touch panel (e32_touch)`);
+  const linux = board.target === 'linux';
   if (board.input && board.input.bluepad32) input.push('Bluetooth gamepads via Bluepad32 (e32_buttons, e32_axis)');
+  if (board.input && board.input.gamepads) input.push('USB / Bluetooth gamepads through SDL (e32_buttons, e32_axis)');
+  if (board.input && board.input.keyboard) input.push('a keyboard, with the same keys as the browser emulator');
   if (Array.isArray(board.buttons) && board.buttons.length) {
     input.push('board buttons: ' + board.buttons.map((b) => `${b.label || 'pin ' + b.pin} = ${b.button}`).join(', '));
   }
@@ -41,7 +44,15 @@ export function boardVars(board) {
     ? `${board.audio.type.toUpperCase()} speaker${board.audio.sample_rate ? ` (${board.audio.sample_rate} Hz)` : ''}`
     : 'none (calls are safe no-ops)';
   const storage = board.sd ? `SD card (${board.sd.filesystem || 'fat'}) on the board, IndexedDB in the browser`
+    : board.storage ? 'files in ~/.local/share/e32/<app>/ on the board, IndexedDB in the browser'
     : 'IndexedDB in the browser only (no SD on the board)';
+  const displaySummary = linux
+    ? `Display: a monitor on a Linux board (${(board.mcu || '').toUpperCase()}, native SDL2 program); the ${w}x${h} screen is scaled up by a whole number. `
+      + 'There is no display bus to wait for as on the ESP32 boards, so speed depends on the work done in app_frame.'
+    : `Display: ${d.driver || 'display'} over ${(d.bus || 'spi').toUpperCase()} at ${spiHz ? Math.round(spiHz / 1e6) : '?'} MHz, rendered in bands of `
+      + `${hal.band_height || 'unknown'} rows. Sending a full frame takes about **${frameMs ? Math.round(frameMs) : '?'} ms**, so a frame `
+      + `where everything changes tops out near **${frameMs ? Math.min(60, Math.floor(1000 / frameMs)) : '?'} FPS** on the board. Bands identical to `
+      + 'the previous frame may be skipped, so mostly-static screens run faster.';
 
   return {
     BOARD_NAME: board.name || board.id,
@@ -51,7 +62,9 @@ export function boardVars(board) {
     HEAP_BYTES: heap,
     HEAP_KB: Math.round(heap / 1000),
     PSRAM: psram ? 'yes' : 'none',
-    HEAP_ADVICE: psram
+    HEAP_ADVICE: linux
+      ? 'This is a Linux board with plenty of memory, but keep per-frame allocation at zero so the app also fits the ESP32 boards.'
+      : psram
       ? 'Large buffers can live in PSRAM, but keep per-frame allocation at zero.'
       : 'Do not allocate a framebuffer (a full screen of RGB565 is ' +
         `${Math.round((w * h * 2) / 1024)} KB). Avoid \`malloc\`/\`new\` in \`app_frame\`; use fixed-size static arrays. Keep big constant data (images, maps) \`static const\` so it stays in flash.`,
@@ -63,6 +76,7 @@ export function boardVars(board) {
     SPI_MHZ: spiHz ? Math.round(spiHz / 1e6) : '?',
     FRAME_MS: frameMs ? Math.round(frameMs) : '?',
     MAX_FPS: frameMs ? Math.min(60, Math.floor(1000 / frameMs)) : '?',
+    DISPLAY_SUMMARY: displaySummary,
     MCU: (board.mcu || 'esp32').toUpperCase(),
     CPU_MHZ: board.cpu_mhz || 240,
     INPUT_SUMMARY: input.join('; '),

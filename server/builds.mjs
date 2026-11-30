@@ -1,4 +1,6 @@
-// wasm / ESP32 builds: spawning the build scripts, diagnostics, coalescing, artifacts.
+// wasm / board builds: spawning the build scripts, diagnostics, coalescing, artifacts.
+// The "esp32" target is the board build: hal/esp32/build_app.mjs, or hal/linux/build_app.mjs for
+// a profile with "target": "linux" (both take the same arguments).
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -139,7 +141,7 @@ export class Builder {
     this.boards = boards;
     this.emit = emit;
     this.env = env;
-    this.scripts = scripts; // {wasm, esp32}
+    this.scripts = scripts; // {wasm, esp32, linux}
     this.queue = new BuildQueue();
     this.nextId = 1;
     this.children = new Set();
@@ -150,7 +152,13 @@ export class Builder {
 
   wasmOut(project, board) { return path.join(this.cacheDir, 'wasm', project, board); }
   artifactsDir(project, board) { return path.join(this.cacheDir, 'artifacts', project, board); }
-  esp32Dir(project, board) { return path.join(this.cacheDir, 'esp32', project, board); }
+  esp32Dir(project, board) { return path.join(this.cacheDir, this.isLinux(board) ? 'linux' : 'esp32', project, board); }
+
+  /** Board profile builds natively for Linux (hal/linux) instead of ESP32. */
+  isLinux(board) { try { return this.boards.get(board).target === 'linux'; } catch { return false; } }
+
+  /** The board build script for a profile. */
+  boardScript(board) { return this.isLinux(board) ? this.scripts.linux : this.scripts.esp32; }
 
   /** Build `target` for project; coalesces with a waiting request for the same board. */
   build(target, { project, board, reason = 'api' }) {
@@ -232,9 +240,9 @@ export class Builder {
     await fsp.rm(old, { recursive: true, force: true });
   }
 
-  /** Run the ESP32 script. extra: {upload, port, onLine, flashId} for flashing. */
+  /** Run the board build script. extra: {upload, port, onLine, flashId} for flashing. */
   async runEsp32Script({ project, board, upload = false, port, onLine }) {
-    const script = this.scripts.esp32;
+    const script = this.boardScript(board);
     if (!fs.existsSync(script)) return { missing: true, script };
     const dir = this.esp32Dir(project, board);
     await fsp.mkdir(dir, { recursive: true });
@@ -254,7 +262,7 @@ export class Builder {
       project, board,
       onLine: (stream, line) => this.emit({ type: 'build.log', buildId, project, target: 'esp32', stream, line }),
     });
-    if (r.missing) return this._scriptMissing('esp32', r.script, base);
+    if (r.missing) return this._scriptMissing(this.isLinux(board) ? 'linux' : 'esp32', r.script, base);
     const ok = r.code === 0 && (r.json ? r.json.ok !== false : true);
     const res = { ok, ...base, durationMs: Date.now() - t0, diagnostics: r.diagnostics };
     if (r.json && r.json.size && typeof r.json.size === 'object') res.size = r.json.size;

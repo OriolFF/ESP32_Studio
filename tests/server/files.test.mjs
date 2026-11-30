@@ -153,7 +153,8 @@ test('create project from template', async () => {
 
 test('boards', async () => {
   const r = await s.api('GET', '/api/boards');
-  assert.deepEqual(r.body.find((b) => b.id === 'fnk0114s'), { id: 'fnk0114s', name: 'Freenove FNK0114S', verified: false, display: { width: 480, height: 320 } });
+  assert.deepEqual(r.body.find((b) => b.id === 'fnk0114s'), { id: 'fnk0114s', name: 'Freenove FNK0114S', target: 'esp32', verified: false, display: { width: 480, height: 320 } });
+  assert.equal(r.body.find((b) => b.id === 'uno-q')?.target, 'linux');
   assert.ok(!r.body.some((b) => b.id === 'schema'));
   const b = await s.api('GET', '/api/boards/fnk0114s');
   assert.equal(b.body.upload_speed, 460800);

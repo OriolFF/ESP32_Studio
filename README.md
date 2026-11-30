@@ -20,7 +20,8 @@ The emulator does not emulate the ESP32's instructions. Apps are written against
 API, [`hal/include/e32.h`](hal/include/e32.h), and the same source is compiled twice:
 
 - to **WebAssembly** with Emscripten, for the emulator in the browser;
-- with **arduino-cli** for the real board.
+- with **arduino-cli** for the real board;
+- natively with **SDL2** for Linux boards like the Arduino UNO Q (built on the board itself).
 
 Both builds share the same renderer and font (`hal/common/`), so the emulator shows the same
 pixels as the board. The emulator also enforces the board's limits: screen size, heap
@@ -36,8 +37,9 @@ board.
 | Hardkernel ODROID-GO (`odroid-go`) | 320x240 ILI9341 | d-pad, A, B, L, Select, Start, Menu; Bluetooth pads | Not tested on hardware | ![](docs/img/board-odroid-go.png) |
 | M5Stack Core Basic / Gray (`m5stack-core`) | 320x240 ILI9342 | 3 buttons, Bluetooth pads | Not tested on hardware | ![](docs/img/board-m5stack-core.png) |
 | LilyGO T-Display-S3 (`t-display-s3`) | 320x170 ST7789 | 2 buttons | Not tested on hardware | ![](docs/img/board-t-display-s3.png) |
+| **Arduino UNO Q** (`uno-q`), Linux side | 480x320, scaled up on a monitor (USB-C video out) | keyboard, USB/Bluetooth pads, mouse or touch screen | Not tested on hardware; tested on arm64 Debian 13 (see [Arduino UNO Q](#arduino-uno-q)) | ![](docs/img/board-uno-q.png) |
 
-Every profile builds with arduino-cli and runs in the emulator (`E32_TEST_ESP32=1 npm test`).
+Every ESP32 profile builds with arduino-cli and every profile runs in the emulator (`E32_TEST_ESP32=1 npm test`).
 "Not tested on hardware" means the pins and settings come from the boards' documentation, but
 no app has been flashed to one yet. The profile says `"verified": false`, and each file's
 `notes` list what to check first.
@@ -335,6 +337,44 @@ node hal/esp32/build_app.mjs --project examples/hello --board boards/fnk0114s.js
   --build-dir .e32-cache/esp32/hello-fps --define E32_FPS_LOG --upload
 ```
 
+## Arduino UNO Q
+
+The UNO Q runs Debian Linux on its Qualcomm QRB2210 processor. esp32_dev uses that side: an app
+becomes a normal Linux program (the `hal/linux` backend, on SDL2), built **on the board** and
+shown full screen on a monitor plugged into the UNO Q through a USB-C hub with video out. The
+480x320 screen is scaled up by a whole number and letterboxed, so pixels look the same as in the
+emulator. The STM32 microcontroller and the LED matrix aren't used yet.
+
+Once, on the board (from a terminal on its desktop, or `ssh arduino@<board-name>.local`):
+
+```sh
+sudo apt install build-essential libsdl2-dev
+```
+
+Then pick **Arduino UNO Q** as the board in the IDE and choose the device in **🔌 Device**:
+
+- **USB:** with the UNO Q plugged in, it is listed as `adb:<serial>` (needs `adb`, from Android
+  platform-tools; Android phones on adb are left out);
+- **network:** start the IDE with `E32_LINUX_HOSTS=arduino@<board-name>.local npm run dev` and it is
+  listed as `ssh:arduino@<board-name>.local`. SSH must log in without a password (`ssh-copy-id`, or a
+  `Host` entry in `~/.ssh/config`); `E32_SSH_OPTS="-i ~/.ssh/my_key"` passes extra ssh options.
+
+| Button | On the UNO Q |
+|---|---|
+| **Build for board** | Compiles here with SDL2 (`brew install sdl2`) to check for errors; the board isn't needed |
+| **Upload** | Sends the sources to `~/e32/apps/<app>` on the board, builds them there (a few seconds, only changed files), stops the app that was running and starts the new one |
+| Console → **Serial** | Follows the app's output (`~/e32/app.log` on the board) |
+| **🔌 Device** → Identify | Shows the board model, Debian version, RAM and which app runs; it restarts nothing |
+
+Keys are the same as in the browser (arrows, Z/X/A/S, Q/W, Enter, Shift, Escape = MENU); Ctrl+Q
+quits and F11 switches between full screen and a window. Save files go to
+`~/.local/share/e32/<app>/`. Without a desktop session, SDL draws through KMS/DRM, which needs the
+user in the `video` and `render` groups.
+
+The native build also runs on a Mac or Linux PC, handy for checking speed or input outside the
+browser: `node hal/linux/build_app.mjs --project examples/hello --board uno-q --build-dir /tmp/hello`
+then `E32_WINDOWED=1 /tmp/hello/out/app`.
+
 ## Adding a board
 
 1. Copy `boards/fnk0114s.json` to `boards/<id>.json` and fill it in.
@@ -353,7 +393,7 @@ node hal/esp32/build_app.mjs --project examples/hello --board boards/fnk0114s.js
 
 | Command | What it runs |
 |---|---|
-| `npm test` | All unit and integration tests: contract, runtime, examples, boards, server, IDE logic, chat (with a stand-in for `claude`), and ESP32 builds of the FNK0114S |
+| `npm test` | All unit and integration tests: contract, runtime, examples, boards, server, IDE logic, chat (with a stand-in for `claude`), ESP32 builds of the FNK0114S, and the Linux backend (pixels equal to the emulator's, upload through a stand-in for `ssh`; needs SDL2) |
 | `E32_TEST_ESP32=1 npm test` | The same, plus a hello build for every board profile with arduino-cli (slow) |
 | `npm run test:contract` | `e32.h` compiles with em++ and the ESP32 toolchain, and every board profile validates |
 | `npm run test:e2e` | The real server and a headless Chrome on a copy of `examples/`: edit, hot swap, error marks, screen fit, and a real Claude chat round trip (costs a few cents; `-- --no-chat` skips it) |
@@ -363,9 +403,10 @@ node hal/esp32/build_app.mjs --project examples/hello --board boards/fnk0114s.js
 
 ```
 hal/include/e32.h     the app API (the contract)
-hal/common/           renderer, drawing API and font shared by both builds
+hal/common/           renderer, drawing API and font shared by every build
 hal/wasm/             WebAssembly backend + build_app.mjs (em++)
 hal/esp32/            ESP32 backend (TFT_eSPI DMA, XPT2046, Bluepad32, SD, DAC) + build_app.mjs
+hal/linux/            Linux backend (SDL2: Arduino UNO Q) + build_app.mjs, ssh/adb transport
 boards/               board profiles + schema
 runtime/              the browser emulator (createEmulator)
 server/               Node server (127.0.0.1): files, builds, flash, serial, SD, chat; API.md

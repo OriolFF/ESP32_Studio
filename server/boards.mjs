@@ -30,7 +30,7 @@ export class Boards {
     for (const id of this.ids()) {
       try {
         const b = this.get(id);
-        out.push({ id, name: b.name, verified: !!b.verified, display: { width: b.display?.width, height: b.display?.height } });
+        out.push({ id, name: b.name, target: b.target || 'esp32', verified: !!b.verified, display: { width: b.display?.width, height: b.display?.height } });
       } catch (e) {
         console.warn(`[e32] bad board profile ${id}: ${e.message}`);
       }

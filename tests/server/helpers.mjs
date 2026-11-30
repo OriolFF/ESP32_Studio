@@ -39,6 +39,8 @@ export async function startServer(opts = {}) {
     E32_SERIAL_HELPER: path.join(FIX, 'fake_serial_helper.mjs'),
     E32_ESPTOOL: path.join(FIX, 'fake_esptool.mjs'),
     E32_SERIAL_GLOB: path.join(devDir, 'tty.fake-*'), // never the real /dev/cu.usbserial-*
+    E32_LINUX_HOSTS: '',        // no ssh: devices unless a test adds them
+    E32_ADB_DISCOVERY: '0',     // never probe real adb devices (phones) from tests
     E32_CHAT_MODULE: path.join(tmp, 'no-chat-module.mjs'),
     ...opts.env,
   };

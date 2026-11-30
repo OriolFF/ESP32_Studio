@@ -4,6 +4,7 @@ import { h } from './dom.js';
 import { showModal } from './modal.js';
 
 const short = (p) => p.replace(/^\/dev\/(cu|tty)\./, '');
+const fmtMem = (b) => (b >= 1 << 30 ? `${(b / (1 << 30)).toFixed(1)} GB` : `${Math.round(b / (1 << 20))} MB`);
 
 /** One-line description of the USB adapter behind a port. */
 export function describeUsb(usb) {
@@ -15,7 +16,7 @@ export function describeUsb(usb) {
 /** What the identify step found running, in words. */
 export function describeRunning(r, boardName) {
   if (!r) return null;
-  if (r.kind === 'e32') return `Running esp32_dev app “${r.app}” (${r.boardName})`;
+  if (r.kind === 'e32') return `Running esp32_dev app “${r.app}”${r.boardName ? ` (${r.boardName})` : ''}`;
   if (r.kind === 'console') return `Running the retro console (${boardName(r.boardId) || r.boardId})`;
   return r.lines?.length ? `Unknown firmware: “${r.lines.at(-1).slice(0, 60)}”` : 'Unknown firmware (prints nothing at boot)';
 }
@@ -31,7 +32,8 @@ export async function openDevicesDialog({ api, current, boardName, currentBoard,
   const working = new Set(); // ports being identified
   const listEl = h('div', { class: 'device-list', role: 'radiogroup', 'aria-label': 'Connected devices' });
   const note = h('p', { class: 'muted small' },
-    'Identify asks the chip what it is and reads what it prints at boot. It resets the board, so the running app restarts.');
+    'Identify asks the chip what it is and reads what it prints at boot. It resets an ESP32 board, so the running app restarts. '
+    + 'Linux boards (UNO Q) are listed when plugged in over USB (adb) or named in E32_LINUX_HOSTS (ssh); Identify on them restarts nothing.');
 
   const load = async () => {
     try { devices = await api('GET', '/api/devices'); error = null; } catch (e) { devices = []; error = e.message; }
@@ -55,14 +57,16 @@ export async function openDevicesDialog({ api, current, boardName, currentBoard,
   function render() {
     if (error) { listEl.replaceChildren(h('p', { class: 'err' }, `Could not list devices: ${error}`)); return; }
     if (!devices.length) {
-      listEl.replaceChildren(h('p', { class: 'muted' }, 'No USB serial devices found. Plug the board in with a data cable, then press Refresh.'));
+      listEl.replaceChildren(h('p', { class: 'muted' }, 'No devices found. Plug the board in with a data cable, then press Refresh. '
+        + 'For an Arduino UNO Q on the network, start the IDE with E32_LINUX_HOSTS=arduino@<board-name>.local.'));
       return;
     }
     listEl.replaceChildren(...devices.map((d) => {
       const info = d.info || {};
       const running = describeRunning(info.running, boardName);
       const matchId = info.running?.boardId;
-      const facts = [info.chip && `${info.chip}${info.revision ? ` ${info.revision}` : ''}`, info.flashSize && `${info.flashSize} flash`, info.mac && `MAC ${info.mac}`].filter(Boolean).join(' · ');
+      const facts = [info.chip && `${info.chip}${info.revision ? ` ${info.revision}` : ''}`, info.flashSize && `${info.flashSize} flash`, info.mac && `MAC ${info.mac}`,
+        info.os, info.memory && `${fmtMem(info.memory)} RAM`].filter(Boolean).join(' · ');
       const busy = working.has(d.path);
       return h('label', { class: `device${d.path === selected ? ' selected' : ''}`, 'data-port': d.path },
         h('input', { type: 'radio', name: 'device', value: d.path, checked: d.path === selected,
@@ -79,7 +83,7 @@ export async function openDevicesDialog({ api, current, boardName, currentBoard,
             matchId && matchId !== currentBoard && boardName(matchId) ? h('span', { class: 'muted' }, ` · IDE board is ${boardName(currentBoard) || currentBoard}`) : null) : null,
           info.error ? h('div', { class: 'err small' }, info.error) : null),
         h('button', { class: 'small', type: 'button', disabled: busy || d.busy,
-          title: 'Read chip info and the boot log (resets the board)',
+          title: d.linux ? 'Ask the board what it is and which app runs' : 'Read chip info and the boot log (resets the board)',
           onclick: (e) => { e.preventDefault(); identify(d.path); } }, busy ? 'Identifying…' : info.chip ? 'Identify again' : 'Identify'));
     }));
   }

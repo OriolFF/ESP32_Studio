@@ -209,13 +209,18 @@ function onSave(path, phase) {
   }
 }
 
+// Boards with "target": "linux" (Arduino UNO Q) build a native program and upload over ssh/adb.
+const isLinuxBoard = (id = state.board) => state.boards.find((b) => b.id === id)?.target === 'linux';
+const boardKind = (id) => (isLinuxBoard(id) ? 'Linux' : 'ESP32');
+
 function handleEsp32Done(e) {
   const key = 'esp32:' + e.buildId;
   if (state.handledBuilds.has(key)) return;
   state.handledBuilds.add(key);
   const sz = e.size ? ` · flash ${fmtBytes(e.size.flash)}${e.size.flashMax ? ' / ' + fmtBytes(e.size.flashMax) : ''}`
     + `${e.size.ram != null ? ` · RAM ${fmtBytes(e.size.ram)}${e.size.ramMax ? ' / ' + fmtBytes(e.size.ramMax) : ''}` : ''}` : '';
-  con.log('board', e.ok ? `ESP32 build #${e.buildId} ok in ${fmtMs(e.durationMs)}${sz}` : `ESP32 build #${e.buildId} failed`, e.ok ? 'ok' : 'err');
+  const kind = boardKind(e.board);
+  con.log('board', e.ok ? `${kind} build #${e.buildId} ok in ${fmtMs(e.durationMs)}${sz}` : `${kind} build #${e.buildId} failed${e.error ? ': ' + e.error : ''}`, e.ok ? 'ok' : 'err');
   for (const d of e.diagnostics || []) con.log('board', `${d.file}:${d.line}:${d.col}: ${d.severity}: ${d.message}`, d.severity === 'error' ? 'err' : 'warn');
   if (!e.ok && e.diagnostics?.length) showDiagnostics(e.diagnostics);
 }
@@ -307,6 +312,12 @@ async function selectBoard(id, { build = true } = {}) {
   let profile;
   try { profile = await boardProfile(id); } catch (err) { toast(`Board ${id}: ${err.message}`, 'err'); return; }
   $('#emu-board').textContent = `${profile.display?.width}×${profile.display?.height}`;
+  // The retro console and the SD tool are ESP32 things.
+  for (const b of ['#btn-restore', '#btn-sd']) $(b).hidden = profile.target === 'linux';
+  $('#btn-build-board').title = profile.target === 'linux'
+    ? 'Compile here for the Linux board (native, SDL2) to check for errors' : 'Compile for the selected ESP32 board (arduino-cli)';
+  $('#btn-upload').title = profile.target === 'linux'
+    ? 'Send to the Linux board (ssh or adb), build it there and start it' : 'Build and flash to the board over USB';
   state.loadedBuildId = null;
   await emu.setBoard(profile, projectName() || 'default');
   if (build) runWasm({ reason: 'board' });
@@ -362,21 +373,24 @@ async function ensureDevice() {
 async function buildForBoard() {
   await withBusy($('#btn-build-board'), async () => {
     con.show('board');
-    con.log('board', `building ${projectName()} for ${state.board} (arduino-cli)…`, 'sys');
+    const kind = boardKind();
+    con.log('board', `building ${projectName()} for ${state.board} (${isLinuxBoard() ? 'native compile check, SDL2' : 'arduino-cli'})…`, 'sys');
     try {
       const res = await api('POST', '/api/build/esp32', { project: projectName(), board: state.board });
       handleEsp32Done({ target: 'esp32', ...res });
-      toast(res.ok ? 'ESP32 build ok' : 'ESP32 build failed', res.ok ? 'ok' : 'err');
-    } catch (err) { con.log('board', `ESP32 build: ${err.message}`, 'err'); toast(err.message, 'err'); }
+      toast(res.ok ? `${kind} build ok` : `${kind} build failed`, res.ok ? 'ok' : 'err');
+    } catch (err) { con.log('board', `${kind} build: ${err.message}`, 'err'); toast(err.message, 'err'); }
   });
 }
 
 async function upload() {
   const port = await ensureDevice();
   if (port === null) return;
-  const ok = await confirmModal('Upload to board',
-    `Build ${projectName()} for ${state.board} and flash it to ${port || 'the first USB serial port'}?\n\n`
-    + 'This replaces the firmware on the board (e.g. the retro console). Use "Restore console" to put it back.',
+  const ok = await confirmModal('Upload to board', isLinuxBoard()
+    ? `Send ${projectName()} to ${port || 'the board'}, build it there and start it?\n\n`
+      + 'This stops the esp32_dev app running on the board, if any. The board needs build-essential and libsdl2-dev.'
+    : `Build ${projectName()} for ${state.board} and flash it to ${port || 'the first USB serial port'}?\n\n`
+      + 'This replaces the firmware on the board (e.g. the retro console). Use "Restore console" to put it back.',
     { confirmLabel: 'Upload' });
   if (!ok) return;
   await withBusy($('#btn-upload'), async () => {

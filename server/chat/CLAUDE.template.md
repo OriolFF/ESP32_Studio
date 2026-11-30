@@ -34,10 +34,7 @@ on the real board ({{BOARD_NAME}}, profile `{{BOARD_ID}}`). The same source buil
   the rest of the frame is dropped. Rough cost: ~16-24 bytes per shape or blit, plus the text
   length; a tilemap costs one command per visible tile. Prefer a few big rects/blits to
   thousands of pixels.
-- Display: {{DISPLAY_DRIVER}} over {{DISPLAY_BUS}} at {{SPI_MHZ}} MHz, rendered in bands of
-  {{BAND_HEIGHT}} rows. Sending a full frame takes about **{{FRAME_MS}} ms**, so a frame
-  where everything changes tops out near **{{MAX_FPS}} FPS** on the board. Bands identical to
-  the previous frame may be skipped, so mostly-static screens run faster.
+- {{DISPLAY_SUMMARY}}
 - CPU: {{MCU}} at {{CPU_MHZ}} MHz. Floats are fine (single precision `float`, not `double`).
 - Input: {{INPUT_SUMMARY}}.
 - Audio: {{AUDIO_SUMMARY}}. Storage: {{STORAGE_SUMMARY}}.
@@ -47,7 +44,7 @@ Full header with doc comments: `{{E32_H_PATH}}` (relative to this folder; read i
 
 Board info
 - `int e32_screen_w(void)`, `int e32_screen_h(void)`, `const char *e32_board_name(void)`,
-  `const char *e32_board_id(void)`, `int e32_target(void)` (`E32_TARGET_WASM`/`E32_TARGET_ESP32`)
+  `const char *e32_board_id(void)`, `int e32_target(void)` (`E32_TARGET_WASM`/`E32_TARGET_ESP32`/`E32_TARGET_LINUX`)
 - `bool e32_has(uint32_t caps)`: all of `E32_CAP_TOUCH | E32_CAP_PAD | E32_CAP_BUTTONS |
   E32_CAP_AUDIO | E32_CAP_STORAGE | E32_CAP_PSRAM | E32_CAP_FRAMEBUFFER`
 - `uint32_t e32_free_heap(void)`

@@ -2,18 +2,29 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://esp32_dev.local/boards/schema.json",
   "title": "esp32_dev board profile",
-  "description": "One ESP32 board. Read by the emulator (screen, limits, input), the ESP32 build (FQBN, flags, partitions) and the server (upload speed). CHANGES GO THROUGH THE LEAD AGENT ONLY.",
+  "description": "One board. Read by the emulator (screen, limits, input), the board build (ESP32: FQBN, flags, partitions; Linux: hal/linux) and the server (upload). CHANGES GO THROUGH THE LEAD AGENT ONLY.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["id", "name", "verified", "mcu", "free_heap_bytes", "psram", "flash_bytes", "display", "touch", "buttons", "input", "audio", "sd", "hal", "arduino_fqbn", "upload_speed", "build_flags"],
+  "required": ["id", "name", "verified", "mcu", "free_heap_bytes", "display", "touch", "buttons", "input", "audio", "hal"],
+  "allOf": [
+    {
+      "if": { "properties": { "target": { "const": "linux" } }, "required": ["target"] },
+      "then": { "properties": { "display": { "type": "object", "properties": { "bus": { "const": "video" } } } } },
+      "else": {
+        "required": ["psram", "flash_bytes", "sd", "arduino_fqbn", "upload_speed", "build_flags"],
+        "properties": { "psram": true, "flash_bytes": true, "sd": true, "arduino_fqbn": true, "upload_speed": true, "build_flags": true }
+      }
+    }
+  ],
   "properties": {
     "$schema": { "type": "string" },
     "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$", "description": "Matches the file name (boards/<id>.json)." },
     "name": { "type": "string", "minLength": 1 },
+    "target": { "enum": ["esp32", "linux"], "description": "HAL backend and build: esp32 (hal/esp32, arduino-cli; the default) or linux (hal/linux, a native SDL2 program, e.g. the Arduino UNO Q). Linux boards don't need the ESP32 fields (psram, flash_bytes, sd, arduino_fqbn, upload_speed, build_flags)." },
     "description": { "type": "string" },
     "url": { "type": "string" },
     "verified": { "type": "boolean", "description": "true only when an app has been built, flashed and seen running on this real board." },
-    "mcu": { "enum": ["esp32", "esp32s2", "esp32s3", "esp32c3", "esp32c6"] },
+    "mcu": { "enum": ["esp32", "esp32s2", "esp32s3", "esp32c3", "esp32c6", "qrb2210"] },
     "cpu_mhz": { "type": "integer", "minimum": 1 },
     "free_heap_bytes": { "type": "integer", "minimum": 1024, "description": "Heap the app can count on with the HAL (and Bluetooth, when used) running. The emulator enforces it as the malloc budget." },
     "psram": { "type": "boolean" },
@@ -25,7 +36,7 @@
       "additionalProperties": false,
       "required": ["driver", "width", "height", "rotation", "color", "swap_bytes", "bus"],
       "properties": {
-        "driver": { "type": "string", "description": "TFT_eSPI driver, e.g. ST7796, ILI9341, ILI9342, ST7789." },
+        "driver": { "type": "string", "description": "TFT_eSPI driver, e.g. ST7796, ILI9341, ILI9342, ST7789; sdl2 on Linux boards." },
         "width": { "type": "integer", "minimum": 1, "description": "Logical width after rotation (what e32_screen_w returns)." },
         "height": { "type": "integer", "minimum": 1, "description": "Logical height after rotation." },
         "native_width": { "type": "integer", "minimum": 1, "description": "Panel width before rotation (TFT_WIDTH)." },
@@ -34,7 +45,7 @@
         "color": { "const": "rgb565" },
         "swap_bytes": { "type": "boolean", "description": "Send RGB565 high byte first (TFT_eSPI setSwapBytes(true))." },
         "invert": { "type": "boolean" },
-        "bus": { "enum": ["spi", "parallel8"] },
+        "bus": { "enum": ["spi", "parallel8", "video"], "description": "video: a Linux board drawing to a monitor (no bus time to model)." },
         "spi_port": { "enum": ["HSPI", "VSPI", "FSPI"] },
         "spi_hz": { "type": "integer", "minimum": 1, "description": "Write clock. The emulator's realistic-speed mode uses it to estimate send time per frame." },
         "spi_read_hz": { "type": "integer", "minimum": 1 },
@@ -58,7 +69,7 @@
           "additionalProperties": false,
           "required": ["type"],
           "properties": {
-            "type": { "enum": ["xpt2046", "ft6236", "cst816", "gt911"] },
+            "type": { "enum": ["xpt2046", "ft6236", "cst816", "gt911", "pointer"], "description": "pointer: the mouse or a touch screen on a Linux board." },
             "cs": { "type": "integer", "minimum": -1 },
             "irq": { "type": "integer", "minimum": -1 },
             "spi_hz": { "type": "integer", "minimum": 1 },
@@ -99,7 +110,9 @@
       "properties": {
         "bluepad32": { "type": "boolean", "description": "Build with Bluepad32 Bluetooth pad support (needs the esp32-bluepad32 core)." },
         "ble": { "type": "boolean", "description": "Allow BLE pads. false on the FNK0114S (BLE scanning starves the classic link)." },
-        "known_pads": { "type": "boolean", "description": "Use the known-pads table + SDP bypass (GameSir G7 Pro fix)." }
+        "known_pads": { "type": "boolean", "description": "Use the known-pads table + SDP bypass (GameSir G7 Pro fix)." },
+        "gamepads": { "type": "boolean", "description": "Linux boards: USB / Bluetooth game controllers through SDL (E32_CAP_PAD)." },
+        "keyboard": { "type": "boolean", "description": "Linux boards: a keyboard, with the browser emulator's key map." }
       }
     },
 
@@ -112,7 +125,7 @@
           "additionalProperties": false,
           "required": ["type"],
           "properties": {
-            "type": { "enum": ["dac", "i2s", "pwm", "buzzer"] },
+            "type": { "enum": ["dac", "i2s", "pwm", "buzzer", "sdl"] },
             "pin": { "type": "integer", "minimum": 0 },
             "dac_channel": { "type": "integer", "minimum": 1, "maximum": 2 },
             "amp_enable_pin": { "type": "integer", "minimum": -1 },
@@ -143,6 +156,24 @@
           }
         }
       ]
+    },
+
+    "storage": {
+      "description": "Linux boards: e32_file_* in the user's data folder (~/.local/share/e32/<app>). ESP32 boards use sd.",
+      "oneOf": [
+        { "type": "null" },
+        { "type": "object", "additionalProperties": false, "required": ["type"], "properties": { "type": { "const": "filesystem" } } }
+      ]
+    },
+
+    "linux": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Linux boards: reaching and building on the board.",
+      "properties": {
+        "ssh_host": { "type": "string", "pattern": "^([A-Za-z0-9._-]+@)?[A-Za-z0-9._:-]+$", "description": "An SSH device (user@host) always offered in the device list. E32_LINUX_HOSTS adds more." },
+        "packages": { "type": "array", "items": { "type": "string" }, "description": "Debian packages the board needs to build apps." }
+      }
     },
 
     "hal": {

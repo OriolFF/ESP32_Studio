@@ -26,10 +26,10 @@ const STAT = {
 export function boardCaps(board) {
   let c = 0;
   if (board.touch) c |= CAPS.TOUCH;
-  if (board.input?.bluepad32) c |= CAPS.PAD;
+  if (board.input?.bluepad32 || board.input?.gamepads) c |= CAPS.PAD;
   if (Array.isArray(board.buttons) && board.buttons.length) c |= CAPS.BUTTONS;
   if (board.audio) c |= CAPS.AUDIO;
-  if (board.sd) c |= CAPS.STORAGE;
+  if (board.sd || board.storage) c |= CAPS.STORAGE;
   if (board.psram) c |= CAPS.PSRAM;
   if (board.hal?.framebuffer) c |= CAPS.FRAMEBUFFER;
   return c;

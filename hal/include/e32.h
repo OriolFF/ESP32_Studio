@@ -4,6 +4,7 @@
  * Every app is written against this header only. The same source builds:
  *   - for the browser emulator: Emscripten -> app.wasm, linked to hal/wasm
  *   - for the board: arduino-cli, linked to hal/esp32 (TFT_eSPI + DMA, XPT2046, Bluepad32, SD)
+ *   - for Linux boards (Arduino UNO Q): the native compiler, linked to hal/linux (SDL2)
  *
  * CHANGES TO THIS FILE GO THROUGH THE LEAD AGENT ONLY. Backends must implement every function
  * declared here; behaviour that differs between targets is called out explicitly.
@@ -63,7 +64,8 @@ typedef enum {
 
 typedef enum {
     E32_TARGET_WASM  = 1,
-    E32_TARGET_ESP32 = 2
+    E32_TARGET_ESP32 = 2,
+    E32_TARGET_LINUX = 3   /* native Linux build (hal/linux, SDL2), e.g. the Arduino UNO Q */
 } e32_target_kind;
 
 int         e32_screen_w(void);       /* logical width, e.g. 480 on the FNK0114S  */

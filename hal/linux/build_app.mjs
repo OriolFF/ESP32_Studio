@@ -1,0 +1,315 @@
+#!/usr/bin/env node
+// Builds an E32 app as a native Linux program (hal/linux, SDL2), here or on the board, and
+// optionally starts it on the board.
+//
+//   node hal/linux/build_app.mjs --project <dir> --board <boards/x.json | id> --build-dir <dir>
+//        [--upload --port <device>] [--json] [--define NAME[=VALUE]]...
+//
+// Same contract as hal/esp32/build_app.mjs (server/API.md "Board build scripts"), so the server
+// can run either one for the board's "target".
+//
+// The build tree is staged in <build-dir>/stage:
+//   Makefile               generated (incremental: -MMD depfiles; OUT=../out holds obj/ and app)
+//   e32/include/e32.h      the API
+//   e32/common/            the shared renderer + font (hal/common)
+//   e32/linux/             this backend (hal/linux/src)
+//   e32/board/e32_board.h  generated from the profile
+//   app/                   the project's sources and headers (not build/, not hidden)
+//
+// Without --upload: builds the stage here with the host compiler and sdl2-config (a compile
+// check that also gives a desktop build: <build-dir>/out/app). Needs SDL2 (brew install sdl2).
+// With --upload --port <device> (ssh:user@host or adb:<serial>, see remote.mjs): sends the stage
+// to ~/e32/apps/<app>/ on the board, builds it there with make + cc + sdl2-config (the board
+// needs: sudo apt install build-essential libsdl2-dev), stops the app that was running and starts
+// the new one on the board's screen. Its output goes to ~/e32/app.log (the IDE's monitor tails it).
+//
+// Compiler diagnostics go to stderr with paths pointing back to the project (and to hal/).
+// --json: the last stdout line is {"ok", "durationMs", "outputs", "port"?, "error"?}.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { sanitizeAppName } from '../esp32/board_header.mjs';
+import { generateLinuxBoardHeader } from './board_config.mjs';
+import { exec, isLinuxDevice, put, shQuote } from './remote.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, '..', '..');
+const SRC_EXT = /\.(c|cc|cpp|cxx)$/i;
+const ALL_EXT = /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|inc)$/i;
+const SAFE_PATH = /^[A-Za-z0-9._+\-/]+$/; // make can't take spaces or shell specials in file names
+
+export function parseArgs(argv) {
+  const o = { defines: [], upload: false, json: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const val = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]; };
+    if (a === '--project') o.project = val();
+    else if (a === '--board') o.board = val();
+    else if (a === '--build-dir') o.buildDir = val();
+    else if (a === '--port' || a === '--device') o.port = val();
+    else if (a === '--upload') o.upload = true;
+    else if (a === '--json') o.json = true;
+    else if (a === '--define' || a === '-D') o.defines.push(val());
+    else if (a === '--help' || a === '-h') o.help = true;
+    else throw new Error(`unknown argument ${a}`);
+  }
+  return o;
+}
+
+function resolveBoardFile(board, projectDir) {
+  let b = board;
+  if (!b) { try { b = JSON.parse(fs.readFileSync(path.join(projectDir, 'e32.json'), 'utf8')).board; } catch { /* none */ } }
+  b = b || 'uno-q';
+  if (b.endsWith('.json') || b.includes('/')) return path.resolve(b);
+  return path.join(ROOT, 'boards', `${b}.json`);
+}
+
+function appNameFor(projectDir) {
+  try { const n = JSON.parse(fs.readFileSync(path.join(projectDir, 'e32.json'), 'utf8')).name; if (n) return n; } catch { /* none */ }
+  return path.basename(projectDir);
+}
+
+function listFiles(dir, re, { skipBuild = false } = {}, base = dir, out = []) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.name.startsWith('.') || e.name === 'node_modules') continue;
+    const abs = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      if (skipBuild && dir === base && e.name === 'build') continue;
+      listFiles(abs, re, { skipBuild }, base, out);
+    } else if (e.isFile() && re.test(e.name)) {
+      out.push(path.relative(base, abs).split(path.sep).join('/'));
+    }
+  }
+  return out.sort();
+}
+
+function writeIfChanged(file, data) {
+  try { if (Buffer.compare(fs.readFileSync(file), Buffer.from(data)) === 0) return false; } catch { /* new */ }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, data);
+  return true;
+}
+
+/** Make `dir` hold exactly `files` (rel -> Buffer|string), keeping unchanged files' mtimes. */
+function mirror(dir, files) {
+  for (const [rel, data] of files) writeIfChanged(path.join(dir, rel), data);
+  if (!fs.existsSync(dir)) return;
+  for (const rel of listFiles(dir, /.*/)) if (!files.has(rel)) fs.rmSync(path.join(dir, rel), { force: true });
+}
+
+function makefile({ appSrcs, halSrcs, defines }) {
+  const objs = [...appSrcs, ...halSrcs].map((s) => `$(OUT)/obj/${s}.o`);
+  return [
+    '# Generated by hal/linux/build_app.mjs. Do not edit.',
+    'OUT ?= out',
+    'CC ?= cc',
+    'CXX ?= c++',
+    'SDL_CFLAGS := $(shell sdl2-config --cflags)',
+    'SDL_LIBS := $(shell sdl2-config --libs)',
+    `FLAGS := -O2 -g -Wall -MMD -MP -Ie32/include -Ie32/board -Ie32/common -Iapp $(SDL_CFLAGS) ${defines.join(' ')}`,
+    `OBJS := ${objs.join(' ')}`,
+    '',
+    '$(OUT)/app: $(OBJS)',
+    '\t$(CXX) $(OBJS) -o $@ $(SDL_LIBS) -lm',
+    '',
+    '$(OUT)/obj/%.c.o: %.c',
+    '\t@mkdir -p $(dir $@)',
+    '\t$(CC) $(FLAGS) -std=gnu11 -c $< -o $@',
+    '',
+    ...['cpp', 'cc', 'cxx'].flatMap((x) => [`$(OUT)/obj/%.${x}.o: %.${x}`, '\t@mkdir -p $(dir $@)', '\t$(CXX) $(FLAGS) -std=gnu++17 -c $< -o $@', '']),
+    '-include $(OBJS:.o=.d)',
+    '',
+  ].join('\n');
+}
+
+/** Write <buildDir>/stage. Returns {stage, appName, profile, maps}. */
+export function prepareStage({ projectDir, boardFile, buildDir, defines = [] }) {
+  const profile = JSON.parse(fs.readFileSync(boardFile, 'utf8'));
+  if (profile.target !== 'linux') throw new Error(`${path.basename(boardFile)} is not a Linux board (its "target" is ${JSON.stringify(profile.target || 'esp32')})`);
+  const appName = sanitizeAppName(appNameFor(projectDir));
+  const stage = path.join(buildDir, 'stage');
+  const files = new Map();
+  const add = (dest, srcDir, re) => { for (const rel of listFiles(srcDir, re)) files.set(`${dest}/${rel}`, fs.readFileSync(path.join(srcDir, rel))); };
+  add('e32/include', path.join(ROOT, 'hal', 'include'), /\.h$/);
+  add('e32/common', path.join(ROOT, 'hal', 'common'), /\.(c|h)$/);
+  add('e32/linux', path.join(HERE, 'src'), /\.(c|h)$/);
+  files.set('e32/board/e32_board.h', generateLinuxBoardHeader(profile, { appName }));
+  const appFiles = listFiles(projectDir, ALL_EXT, { skipBuild: true });
+  for (const rel of appFiles) {
+    if (!SAFE_PATH.test(rel)) throw new Error(`file name not supported by the Linux build (use letters, digits, . _ - +): ${rel}`);
+    files.set(`app/${rel}`, fs.readFileSync(path.join(projectDir, rel)));
+  }
+  const appSrcs = appFiles.filter((f) => SRC_EXT.test(f)).map((f) => `app/${f}`);
+  if (appSrcs.length === 0) throw new Error(`no .c/.cpp files in ${projectDir}`);
+  const halSrcs = [...files.keys()].filter((f) => /^e32\/(common|linux)\/.*\.c$/.test(f)).sort();
+  const defs = [
+    '-DE32_TARGET_LINUX_BUILD=1', `-DE32_BOARD_W=${profile.display.width}`, `-DE32_BOARD_H=${profile.display.height}`,
+    ...defines.map((d) => (d.startsWith('-D') ? d : `-D${d}`)),
+  ];
+  for (const d of defs) if (!/^-D[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.+-]*)?$/.test(d)) throw new Error(`bad define: ${d}`);
+  files.set('Makefile', makefile({ appSrcs, halSrcs, defines: defs }));
+  mirror(stage, files);
+  // stage-relative prefixes -> where the file really lives, for diagnostics
+  const maps = [
+    ['app/', projectDir + path.sep],
+    ['e32/include/', path.join(ROOT, 'hal', 'include') + path.sep],
+    ['e32/common/', path.join(ROOT, 'hal', 'common') + path.sep],
+    ['e32/linux/', path.join(HERE, 'src') + path.sep],
+    ['e32/board/', path.join(stage, 'e32', 'board') + path.sep],
+  ];
+  return { stage, appName, profile, maps };
+}
+
+/** Rewrite stage-relative paths in a compiler line to local paths. */
+export function mapLine(line, maps) {
+  let s = line;
+  for (const [from, to] of maps) s = s.replace(new RegExp(`(^|[\\s'"(\`])(?:\\./)?${from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g'), `$1${to}`);
+  return s;
+}
+
+function run(cmd, args, { cwd, onLine, env }) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const tail = [];
+    const handle = (stream) => {
+      let buf = '';
+      return [(d) => {
+        buf += d;
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); tail.push(l); onLine(stream, l); }
+      }, () => { if (buf) { tail.push(buf); onLine(stream, buf); } }];
+    };
+    const [od, oe] = handle('stdout'), [ed, ee] = handle('stderr');
+    child.stdout.setEncoding('utf8').on('data', od);
+    child.stderr.setEncoding('utf8').on('data', ed);
+    child.on('error', (e) => { tail.push(e.message); resolve({ code: 127, tail }); });
+    child.on('close', (code) => { oe(); ee(); resolve({ code, tail }); });
+  });
+}
+
+const which = (name) => (process.env.PATH || '').split(path.delimiter).some((d) => d && fs.existsSync(path.join(d, name)));
+
+/** Board-side scripts. All paths are under ~/e32; the app's folder is ~/e32/apps/<app>. */
+export const REMOTE = {
+  base: '$HOME/e32',
+  tools: 'for t in make cc c++ sdl2-config; do command -v $t >/dev/null 2>&1 || missing="$missing $t"; done; '
+    + 'if [ -n "$missing" ]; then echo "e32: the board is missing:$missing. On the board run: sudo apt install build-essential libsdl2-dev" >&2; exit 3; fi',
+  /** Unpack the uploaded stage next to the old one; copy only changed files so make stays incremental. */
+  sync: (app, tar) => [
+    'set -e',
+    `D="$HOME/e32/apps/${app}"`,
+    'mkdir -p "$D/src" "$D/out"',
+    'rm -rf "$D/.in" && mkdir "$D/.in"',
+    `tar -xf ${tar} -C "$D/.in" && rm -f ${tar}`,
+    'cd "$D/.in"',
+    'find . -type f | while IFS= read -r f; do cmp -s "$f" "../src/$f" || { mkdir -p "../src/${f%/*}"; cp "$f" "../src/$f"; }; done',
+    'cd "$D/src"',
+    'find . -type f | while IFS= read -r f; do [ -e "../.in/$f" ] || rm -f "$f"; done',
+    'rm -rf "$D/.in"',
+  ].join('\n'),
+  build: (app, jobs) => `cd "$HOME/e32/apps/${app}/src" && make -j${jobs} OUT=../out`,
+  /** Stop the running app (any e32 app), then start this one on the board's display. */
+  start: (app) => [
+    'E="$HOME/e32"',
+    'if [ -f "$E/app.pid" ]; then kill "$(cat "$E/app.pid")" 2>/dev/null || true; sleep 0.3; kill -9 "$(cat "$E/app.pid")" 2>/dev/null || true; fi',
+    'if [ -z "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; then',
+    '  R="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"',
+    '  if [ -S "$R/wayland-0" ]; then export XDG_RUNTIME_DIR="$R" WAYLAND_DISPLAY=wayland-0; fi',
+    '  if [ -S /tmp/.X11-unix/X0 ]; then export DISPLAY=:0; fi',
+    'fi',
+    `echo "${app}" > "$E/current"`,
+    `cd "$E/apps/${app}"`,
+    ': > "$E/app.log"',
+    'if command -v setsid >/dev/null 2>&1; then S=setsid; else S=; fi',
+    '$S nohup ./out/app </dev/null >>"$E/app.log" 2>&1 &',
+    'echo $! > "$E/app.pid"',
+    'sleep 1',
+    'if kill -0 "$(cat "$E/app.pid")" 2>/dev/null; then echo "e32: started ' + app + ' (pid $(cat "$E/app.pid"))"; else echo "e32: the app exited right away:" >&2; tail -n 20 "$E/app.log" >&2; exit 4; fi',
+  ].join('\n'),
+  stop: 'E="$HOME/e32"; if [ -f "$E/app.pid" ]; then kill "$(cat "$E/app.pid")" 2>/dev/null; rm -f "$E/app.pid"; fi; true',
+  log: 'E="$HOME/e32"; mkdir -p "$E"; touch "$E/app.log"; exec tail -n 200 -F "$E/app.log"',
+  identify: [
+    'echo "model=$(tr -d \'\\0\' < /proc/device-tree/model 2>/dev/null)"',
+    'echo "kernel=$(uname -srm)"',
+    'if [ -r /etc/os-release ]; then . /etc/os-release; fi; echo "os=$PRETTY_NAME"',
+    'echo "user=$(id -un)"',
+    'echo "mem=$(awk \'/MemTotal/ {print $2}\' /proc/meminfo)"',
+    'for t in make cc sdl2-config; do command -v $t >/dev/null 2>&1 || echo "missing=$t"; done',
+    'E="$HOME/e32"; if [ -f "$E/app.pid" ] && kill -0 "$(cat "$E/app.pid")" 2>/dev/null; then echo "app=$(cat "$E/current" 2>/dev/null)"; fi',
+    'tail -n 50 "$E/app.log" 2>/dev/null | grep "^\\[e32\\] .* (.*), app " | tail -n 1 | sed "s/^/boot=/"',
+    'true',
+  ].join('\n'),
+};
+
+export async function build(opts) {
+  const t0 = Date.now();
+  const log = opts.log || ((s) => process.stderr.write(s + '\n'));
+  const fail = (error, extra = {}) => ({ ok: false, durationMs: Date.now() - t0, outputs: [], error, ...extra });
+  const projectDir = path.resolve(opts.project || process.env.INIT_CWD || process.cwd());
+  if (!fs.existsSync(projectDir)) return fail(`project folder not found: ${projectDir}`);
+  const boardFile = resolveBoardFile(opts.board, projectDir);
+  if (!fs.existsSync(boardFile)) return fail(`board profile not found: ${boardFile}`);
+  const buildDir = path.resolve(opts.buildDir || path.join(projectDir, 'build', 'linux'));
+  let st;
+  try { st = prepareStage({ projectDir, boardFile, buildDir, defines: opts.defines }); } catch (e) { return fail(e.message); }
+  const { stage, appName, maps } = st;
+
+  if (!opts.upload) {
+    if (!which('sdl2-config')) return fail('sdl2-config not found: install SDL2 to compile Linux boards here (macOS: brew install sdl2; Debian: sudo apt install libsdl2-dev). Upload builds on the board instead.');
+    const out = path.join(buildDir, 'out');
+    const r = await run('make', ['-j', String(Math.max(2, os.cpus().length)), 'OUT=../out'], {
+      cwd: stage, onLine: (stream, l) => log(mapLine(l, maps)),
+    });
+    if (r.code !== 0) return fail(r.code === 127 ? 'make not found' : 'compile failed');
+    return { ok: true, durationMs: Date.now() - t0, outputs: [path.join(out, 'app')] };
+  }
+
+  const dev = opts.port;
+  if (!isLinuxDevice(dev)) return fail(`--upload needs --port ssh:user@host or adb:<serial> (got ${dev || 'nothing'})`);
+  const onLine = (stream, l) => log(mapLine(l, maps)); // make runs in the stage copy, so paths are stage-relative
+  const remoteOut = `~/e32/apps/${appName}/out/app`;
+
+  // 1. pack the stage
+  const tarFile = path.join(buildDir, 'stage.tar');
+  // --no-xattrs (+ COPYFILE_DISABLE for macOS tar): no Apple metadata for GNU tar on the board to warn about
+  const tr = await run('tar', ['--no-xattrs', '-cf', tarFile, '-C', stage, '.'], { onLine: (s, l) => log(l), env: { ...process.env, COPYFILE_DISABLE: '1' } });
+  if (tr.code !== 0) return fail('could not pack the build tree (tar)');
+  // 2. send it and sync it into the app folder on the board
+  log(`e32: sending ${appName} to ${dev}`);
+  const remoteTar = `/tmp/e32-${appName}-${process.pid}.tar`;
+  const pr = await put(dev, tarFile, remoteTar, { onLine });
+  if (pr.code !== 0) return fail(`could not reach ${dev}: ${lastLine(pr.output) || `exit ${pr.code}`}`, { port: dev });
+  const sr = await exec(dev, `${REMOTE.tools}\n${REMOTE.sync(appName, shQuote(remoteTar))}`, { onLine });
+  if (sr.code === 3) return fail(lastLine(sr.output), { port: dev });
+  if (sr.code !== 0) return fail(`sync on the board failed: ${lastLine(sr.output) || `exit ${sr.code}`}`, { port: dev });
+  // 3. build on the board
+  log(`e32: building on ${dev}`);
+  const br = await exec(dev, `${REMOTE.build(appName, 4)} 2>&1`, { onLine });
+  if (br.code !== 0) return fail('compile failed on the board', { port: dev });
+  // 4. restart the app
+  const rr = await exec(dev, REMOTE.start(appName), { onLine });
+  if (rr.code !== 0) return fail(rr.code === 4 ? 'the app exited right after starting (see the log above)' : `could not start the app: ${lastLine(rr.output)}`, { port: dev });
+  return { ok: true, durationMs: Date.now() - t0, outputs: [remoteOut], port: dev };
+}
+
+const lastLine = (s) => String(s || '').trim().split('\n').filter(Boolean).pop() || '';
+
+async function main() {
+  let o;
+  try { o = parseArgs(process.argv.slice(2)); } catch (e) { process.stderr.write(`e32 linux build: ${e.message}\n`); process.exit(2); }
+  if (o.help) {
+    process.stdout.write('usage: node hal/linux/build_app.mjs --project <dir> --board <id|file> --build-dir <dir> [--upload --port ssh:user@host|adb:<serial>] [--json]\n');
+    return;
+  }
+  const res = await build(o);
+  if (!res.ok && res.error) process.stderr.write(`e32: ${res.error}\n`);
+  if (o.json) process.stdout.write(JSON.stringify(res) + '\n');
+  else if (res.ok) process.stdout.write(`built ${res.outputs[0]} in ${res.durationMs} ms\n`);
+  process.exitCode = res.ok ? 0 : 1;
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
+  main().catch((e) => { process.stderr.write(`e32 linux build: ${e.stack || e}\n`); process.exit(1); });
+}

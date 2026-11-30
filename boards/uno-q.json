@@ -1,0 +1,40 @@
+{
+  "$schema": "./schema.json",
+  "id": "uno-q",
+  "name": "Arduino UNO Q",
+  "target": "linux",
+  "description": "Qualcomm QRB2210 (4x Cortex-A53 2.0 GHz, Debian Linux, 2 or 4 GB RAM) side of the UNO Q. Apps run as native SDL2 programs on a monitor plugged in through a USB-C hub with video out; input from a keyboard, USB or Bluetooth pads, and the mouse or a touch screen.",
+  "url": "https://docs.arduino.cc/hardware/uno-q/",
+  "verified": false,
+  "mcu": "qrb2210",
+  "cpu_mhz": 2000,
+  "free_heap_bytes": 67108864,
+  "psram": false,
+  "display": {
+    "driver": "sdl2",
+    "width": 480,
+    "height": 320,
+    "rotation": 0,
+    "color": "rgb565",
+    "swap_bytes": false,
+    "bus": "video"
+  },
+  "touch": { "type": "pointer" },
+  "buttons": [],
+  "input": { "bluepad32": false, "gamepads": true, "keyboard": true },
+  "audio": { "type": "sdl", "sample_rate": 22050 },
+  "sd": null,
+  "storage": { "type": "filesystem" },
+  "hal": { "band_height": 16, "draw_list_bytes": 65536, "framebuffer": true },
+  "linux": {
+    "packages": ["build-essential", "libsdl2-dev"]
+  },
+  "notes": [
+    "Board facts from docs.arduino.cc/hardware/uno-q (2026-11-30). Not yet run on the board.",
+    "The logical screen is 480x320 so apps written for the FNK0114S run unchanged; it is scaled up by a whole number and letterboxed on the monitor.",
+    "Only the Linux side (QRB2210) is used. The STM32U585 MCU and the 8x13 LED matrix are not part of the e32 API yet.",
+    "Upload builds on the board: it needs `sudo apt install build-essential libsdl2-dev` once.",
+    "Devices: adb:<serial> when plugged in over USB (found automatically), or ssh:user@host from E32_LINUX_HOSTS.",
+    "Without a desktop session SDL falls back to KMS/DRM, which needs the user in the video and render groups."
+  ]
+}
