@@ -5,8 +5,13 @@
 #define PI_F 3.14159265f
 
 // ---- terrain: a TN x TN heightmap, TC metres per cell, split into 8x8-cell chunks ----
+#if GFX_LITE // ESP32: a coarser grid over the same 504 m world
+#define TN 64
+#define TC 8.0f
+#else
 #define TN 128
 #define TC 4.0f
+#endif
 #define TSIZE ((TN - 1) * TC)
 #define TCHUNK 8
 #define TNCH ((TN - 1 + TCHUNK - 1) / TCHUNK)
@@ -61,10 +66,11 @@ struct Vent { float x, z, y; int state; float t, period; };
 extern Vent g_vent[MAX_VENT];
 extern int g_nvent;
 
-extern float g_th[TN * TN];
 extern float g_lava_level;
 extern V3 g_sun;
+#if !GFX_LITE
 extern uint16_t g_minimap[MM * MM];
+#endif
 
 void  world_generate(int level, uint32_t seed);
 float terrain_h(float x, float z);
@@ -118,4 +124,5 @@ int   pad_base(void);
 
 // pilot.cpp
 void autopilot(float dt, Input *in);
+extern int g_pilot_force;
 int  pilot_target(void);

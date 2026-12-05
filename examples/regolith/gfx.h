@@ -1,13 +1,30 @@
 // gfx.h - a small software 3D renderer (shared design with IRON HORIZON), used by REGOLITH RESCUE.
 //
-// Everything is drawn into our own RGB565 framebuffer with a 1/z depth buffer, then sent to
-// the screen as one e32_blit per frame. Faces are filled flat shaded triangles (z-buffered),
-// edges are 3D lines depth-tested against those faces, which gives the vector look with real
-// hidden-line removal. Needs ~900 KB of static RAM (fine on the UNO Q and in the browser).
+// Two back ends behind one API, picked at compile time from the board profile:
+//
+// FULL (boards with a framebuffer: UNO Q, the browser): everything is drawn into our own
+//   RGB565 framebuffer with a 1/z depth buffer, then sent to the screen as one e32_blit per
+//   frame. Faces are filled flat shaded triangles (z-buffered), edges are 3D lines
+//   depth-tested against those faces: the vector look with real hidden-line removal. Needs
+//   ~900 KB of static RAM.
+//
+// LITE (boards without one: ESP32, ESP32-S3; ~60 KB for the whole app): nothing is filled.
+//   A frame is rendered in two passes over the same scene code. The DEPTH pass rasterizes
+//   terrain and solid meshes into a quarter-resolution depth buffer (1 byte per 4x4 pixels,
+//   ~10 KB); the LINES pass then emits only the visible parts of every 3D line as e32 draw
+//   list commands (each line split into runs where it is in front of that buffer). Convex
+//   meshes draw only the edges of front-facing faces. A byte budget keeps a frame inside the
+//   HAL's draw list.
 #pragma once
 #include <math.h>
 #include <stdint.h>
 #include "e32.h"
+
+#if defined(E32_BOARD_FRAMEBUFFER) && !E32_BOARD_FRAMEBUFFER
+#define GFX_LITE 1
+#else
+#define GFX_LITE 0
+#endif
 
 #define GFX_MAX_W 480
 #define GFX_MAX_H 320
@@ -57,8 +74,30 @@ struct Camera {
 };
 extern Camera g_cam;
 extern int g_w, g_h;
+#if !GFX_LITE
 extern uint16_t g_fb[GFX_MAX_W * GFX_MAX_H];
 extern float g_zb[GFX_MAX_W * GFX_MAX_H];
+#else
+// ---- lite back end ----
+#define GFX_DS 4                       // depth buffer: one cell per 4x4 pixels
+#define GFX_DW (GFX_MAX_W / GFX_DS)
+#define GFX_DH (GFX_MAX_H / GFX_DS)
+enum { GFX_PASS_DEPTH, GFX_PASS_LINES };
+extern int g_gfx_pass;
+extern uint32_t g_dl_bytes;            // draw list bytes this frame (an estimate of the HAL's)
+#define GFX_DL_BUDGET 15200u           // keep under the profile's 16384 (text adds more)
+#define GFX_DL_WORLD 12600u            // the 3D scene's share; the HUD gets the rest
+extern uint32_t g_dl_limit;            // current cap (GFX_DL_WORLD while the scene draws)
+void gfx_lite_begin(void);             // start of frame: clear depth and the byte count
+bool gfx_lite_sky(int x, int y);       // nothing solid drawn at that pixel
+int  gfx_lite_ground_top(int x);       // first row (in pixels) with terrain at column x, or g_h
+static inline bool gfx_budget(uint32_t bytes) { return g_dl_bytes + bytes <= g_dl_limit; }
+// e32 drawing that counts against the budget (HUD, sky)
+void gfx_rect(int x, int y, int w, int h, uint16_t col, bool fill);
+void gfx_pixel(int x, int y, uint16_t col);
+void gfx_circle(int x, int y, int r, uint16_t col, bool fill);
+void gfx_text(int x, int y, const char *s, uint16_t col, int scale);
+#endif
 extern float g_fog_start, g_fog_end;
 extern uint16_t g_fog_col; // what distant things fade into
 extern int g_render_mode; // 0 phosphor, 1 classic wireframe, 2 solid
@@ -84,9 +123,15 @@ void gfx_fill_circle2d(int cx, int cy, int r, uint16_t col);
 void gfx_present(void);
 
 // ---- meshes ----
+#if GFX_LITE
+#define MESH_MAX_V 26
+#define MESH_MAX_F 24
+#define MESH_MAX_E 48
+#else
 #define MESH_MAX_V 40
 #define MESH_MAX_F 40
 #define MESH_MAX_E 96
+#endif
 struct Mesh {
     int nv, nf, ne;
     V3 v[MESH_MAX_V];
@@ -94,6 +139,7 @@ struct Mesh {
     uint8_t f[MESH_MAX_F][5];
     V3 n[MESH_MAX_F];
     uint8_t e[MESH_MAX_E][2];
+    uint8_t ef[MESH_MAX_E][2];  // the (up to) two faces each edge borders, 255 = none
     float radius;
 };
 void mesh_begin(Mesh *m);

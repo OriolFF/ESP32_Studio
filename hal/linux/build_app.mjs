@@ -146,6 +146,7 @@ export function prepareStage({ projectDir, boardFile, buildDir, defines = [] }) 
   const halSrcs = [...files.keys()].filter((f) => /^e32\/(common|linux)\/.*\.c$/.test(f)).sort();
   const defs = [
     '-DE32_TARGET_LINUX_BUILD=1', `-DE32_BOARD_W=${profile.display.width}`, `-DE32_BOARD_H=${profile.display.height}`,
+    `-DE32_BOARD_FRAMEBUFFER=${profile.hal?.framebuffer ? 1 : 0}`,
     ...defines.map((d) => (d.startsWith('-D') ? d : `-D${d}`)),
   ];
   for (const d of defs) if (!/^-D[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_.+-]*)?$/.test(d)) throw new Error(`bad define: ${d}`);

@@ -177,7 +177,7 @@ node hal/wasm/build_app.mjs --project <dir> --board <boards/x.json> --out <dir> 
 - Compiles every `.c/.cpp` in the project (not `build/`) with `em++`, links the precompiled HAL
   library (`hal/wasm/build/libe32.a`, built on demand), writes `<out>/app.wasm` (and any glue
   the runtime needs, e.g. `<out>/app.js`, which the server serves next to it).
-- Defines `E32_BOARD_W`, `E32_BOARD_H` and `E32_TARGET_WASM_BUILD=1`.
+- Defines `E32_BOARD_W`, `E32_BOARD_H`, `E32_BOARD_FRAMEBUFFER` (0 or 1, the profile's `hal.framebuffer`) and `E32_TARGET_WASM_BUILD=1` (the Linux and ESP32 builds define the same board macros).
 - Prints compiler output (GCC-style diagnostics) on stderr. Exit code 0 = success.
 - `--json`: last stdout line is `{"ok", "durationMs", "outputs": [...]}`.
 - With no `--project`, uses `$INIT_CWD` (so `npm run build:wasm` works from inside a project).

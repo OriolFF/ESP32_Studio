@@ -9,6 +9,7 @@
 #include "game.h"
 
 static int s_target = -1;
+int g_pilot_force = -1; // guided mode: the pad the pilot chose (-1 = the planner decides)
 static float s_retarget;
 
 float tilt_for_accel(float ax, float ay, float az, float yaw, float maxTilt, float *pitch, float *roll) {
@@ -111,6 +112,7 @@ void autopilot(float dt, Input *in) {
         if (!keep) s_target = pilot_target();
         s_retarget = 1.0f;
     }
+    if (g_pilot_force >= 0) s_target = g_pilot_force;
     const Pad &tp = g_pad[s_target];
     float dx = tp.x - s.p.x, dz = tp.z - s.p.z;
     float dist = sqrtf(dx * dx + dz * dz);

@@ -162,6 +162,7 @@ export function prepareSketch({ projectDir, boardFile, buildDir, defines = [], e
     '-DE32_TARGET_ESP32_BUILD=1',
     `-DE32_BOARD_W=${profile.display.width}`,
     `-DE32_BOARD_H=${profile.display.height}`,
+    `-DE32_BOARD_FRAMEBUFFER=${profile.hal?.framebuffer ? 1 : 0}`,
     ...defines.map((d) => (d.startsWith('-D') ? d : `-D${d}`)),
     ...(extraFlags ? extraFlags.split(/\s+/).filter(Boolean) : []),
   ];

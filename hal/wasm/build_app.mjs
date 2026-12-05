@@ -254,7 +254,7 @@ export async function buildApp({ project, board, out, log = (s) => process.stder
   const sources = listSources(projectDir);
   if (sources.length === 0) return fail(`e32 build: no .c/.cpp files in ${projectDir}`);
 
-  const boardDefs = [`-DE32_BOARD_W=${W}`, `-DE32_BOARD_H=${H}`, `-I${projectDir}`];
+  const boardDefs = [`-DE32_BOARD_W=${W}`, `-DE32_BOARD_H=${H}`, `-DE32_BOARD_FRAMEBUFFER=${profile.hal?.framebuffer ? 1 : 0}`, `-I${projectDir}`];
   const flagsFor = (rel) => {
     const isC = path.extname(rel).toLowerCase() === '.c';
     return [...APP_COMMON, ...(isC ? C_STD : CXX_STD), ...boardDefs];

@@ -3,16 +3,27 @@
 // culled, fogged; vector grid lines depth-tested against the filled surface).
 #include "game.h"
 #include <string.h>
+#include <stdlib.h>
 
-float g_th[TN * TN];
+// heights: floats on the full build; 1/16 m fixed point on the lite (ESP32) build to save RAM
+#if GFX_LITE
+static int16_t *g_th; // heap (see world_generate)
+static inline float HGET(int k) { return g_th[k] * (1.0f / 16); }
+static inline void HSET(int k, float v) { g_th[k] = (int16_t)clampf(v * 16 + (v >= 0 ? 0.5f : -0.5f), -32000, 32000); }
+#else
+static float g_th[TN * TN];
+static inline float HGET(int k) { return g_th[k]; }
+static inline void HSET(int k, float v) { g_th[k] = v; }
+uint16_t g_minimap[MM * MM];
+#endif
 float g_lava_level = -1e9f;
 V3 g_sun;
-uint16_t g_minimap[MM * MM];
 Pad g_pad[MAX_PAD];
 int g_npad;
 Vent g_vent[MAX_VENT];
 int g_nvent;
 
+#if !GFX_LITE
 #define NTRI ((TN - 1) * (TN - 1) * 2)
 static uint8_t s_tlit[NTRI];   // lighting * albedo, 0..255
 static uint8_t s_tlava[NTRI];
@@ -20,10 +31,13 @@ static uint16_t s_tcol[NTRI];
 static bool s_cols_dirty = true;
 static int s_cols_mode = -1;
 static float s_cmin[TNCH * TNCH], s_cmax[TNCH * TNCH];
+#endif
 static uint32_t s_nseed, s_wr;
 
-static inline float H(int i, int j) { return g_th[j * TN + i]; }
+static inline float H(int i, int j) { return HGET(j * TN + i); }
+#if !GFX_LITE
 static inline int tri_idx(int i, int j) { return (j * (TN - 1) + i) * 2; }
+#endif
 
 // ---------------------------------------------------------------- noise
 static float hashf(int x, int y) {
@@ -74,11 +88,16 @@ V3 terrain_normal(float x, float z) {
 
 bool terrain_is_lava(float x, float z) {
     if (g_lava_level < -1e8f) return false;
+#if GFX_LITE
+    return terrain_h(x, z) <= g_lava_level + 0.05f;
+#else
     float gx = clampf(x / TC, 0, TN - 1.001f), gz = clampf(z / TC, 0, TN - 1.001f);
     int i = (int)gx, j = (int)gz;
     return s_tlava[tri_idx(i, j) + (gx - i > gz - j ? 0 : 1)] != 0;
+#endif
 }
 
+#if !GFX_LITE
 // ---------------------------------------------------------------- shading
 static void shade_rect(int i0, int j0, int i1, int j1) {
     if (i0 < 0) i0 = 0;
@@ -163,8 +182,16 @@ void minimap_build(void) {
         }
 }
 
+#else
+void terrain_colors_dirty(void) {}
+void minimap_build(void) {}
+#endif
+
 // ---------------------------------------------------------------- shaping
 static void after_edit(float x, float z, float r) {
+#if GFX_LITE
+    (void)x; (void)z; (void)r;
+#else
     int i0 = (int)((x - r) / TC) - 1, i1 = (int)((x + r) / TC) + 1;
     int j0 = (int)((z - r) / TC) - 1, j1 = (int)((z + r) / TC) + 1;
     shade_rect(i0, j0, i1, j1);
@@ -174,6 +201,7 @@ static void after_edit(float x, float z, float r) {
             if (a0 + TCHUNK < i0 || a0 > i1 || b0 + TCHUNK < j0 || b0 > j1) continue;
             chunk_bounds(ci, cj);
         }
+#endif
 }
 
 template <typename F> static void edit_cells(float x, float z, float r, F f) {
@@ -186,7 +214,10 @@ template <typename F> static void edit_cells(float x, float z, float r, F f) {
     for (int j = j0; j <= j1; j++)
         for (int i = i0; i <= i1; i++) {
             float d = dist2d(x, z, i * TC, j * TC);
-            if (d <= r) f(g_th[j * TN + i], d);
+            if (d > r) continue;
+            float h = HGET(j * TN + i);
+            f(h, d);
+            HSET(j * TN + i, h);
         }
 }
 
@@ -223,6 +254,10 @@ void terrain_crater(float x, float z, float r, float depth) {
 
 // ---------------------------------------------------------------- generation
 void world_generate(int level, uint32_t seed) {
+#if GFX_LITE
+    if (!g_th) g_th = (int16_t *)calloc(TN * TN, sizeof(int16_t));
+    if (!g_th) { e32_log("world: out of memory"); return; }
+#endif
     s_nseed = seed;
     s_wr = seed * 2654435761u + 12345u;
     g_lava_level = -1e9f;
@@ -240,7 +275,7 @@ void world_generate(int level, uint32_t seed) {
             }
             float d = dist2d(x, z, cx, cz);
             if (d > 200) { float k = (d - 200) / 40.0f; h += fminf(k * k * 30.0f, 170.0f); }
-            g_th[j * TN + i] = h;
+            HSET(j * TN + i, h);
         }
     for (int c = 0; c < g_md.craters; c++) {
         float x = 20 + wrand() * (TSIZE - 40), z = 20 + wrand() * (TSIZE - 40);
@@ -285,7 +320,8 @@ void world_generate(int level, uint32_t seed) {
         p.domeX = p.x + sinf(p.domeYaw) * off;
         p.domeZ = p.z + cosf(p.domeYaw) * off;
         float mx = (p.x + p.domeX) * 0.5f, mz = (p.z + p.domeZ) * 0.5f;
-        float rr = off * 0.5f + (p.type == PAD_BASE ? 8.0f : 5.0f);
+        // on the coarse ESP32 grid, flatten one cell further so every triangle under the pad is level
+        float rr = off * 0.5f + (p.type == PAD_BASE ? 8.0f : 5.0f) + (GFX_LITE ? TC * 1.2f : 0.0f);
         if (p.type == PAD_CREW && wrand() < g_md.mesa) {
             float top = avg_h(mx, mz, rr) + 12 + wrand() * 10;
             flatten(mx, mz, rr, 7, top); // steep sided plateau
@@ -312,10 +348,10 @@ void world_generate(int level, uint32_t seed) {
         for (int k = 0; k < g_npad; k++) {
             Pad &p = g_pad[k];
             float mx = (p.x + p.domeX) * 0.5f, mz = (p.z + p.domeZ) * 0.5f;
-            float rr = dist2d(p.x, p.z, p.domeX, p.domeZ) * 0.5f + (p.type == PAD_BASE ? 8.0f : 5.0f);
+            float rr = dist2d(p.x, p.z, p.domeX, p.domeZ) * 0.5f + (p.type == PAD_BASE ? 8.0f : 5.0f) + (GFX_LITE ? TC * 1.2f : 0.0f);
             if (avg_h(mx, mz, rr) < g_lava_level + 3) flatten(mx, mz, rr, 7, g_lava_level + 4 + wrand() * 4);
         }
-        for (int t = 0; t < TN * TN; t++) if (g_th[t] < g_lava_level) g_th[t] = g_lava_level;
+        for (int t = 0; t < TN * TN; t++) if (HGET(t) < g_lava_level) HSET(t, g_lava_level);
     }
     for (int k = 0; k < g_npad; k++) g_pad[k].y = terrain_h(g_pad[k].x, g_pad[k].z);
 
@@ -342,12 +378,15 @@ void world_generate(int level, uint32_t seed) {
     }
     for (int k = 0; k < g_nvent; k++) g_vent[k].y = terrain_h(g_vent[k].x, g_vent[k].z);
 
+#if !GFX_LITE
     shade_rect(0, 0, TN - 2, TN - 2);
     for (int cj = 0; cj < TNCH; cj++)
         for (int ci = 0; ci < TNCH; ci++) chunk_bounds(ci, cj);
+#endif
     minimap_build();
 }
 
+#if !GFX_LITE
 // ---------------------------------------------------------------- rendering
 static inline bool sphere_out(V3 c, float rad, float tx, float ty) {
     // outside one of the four side planes x = +-tx z, y = +-ty z
@@ -433,3 +472,98 @@ void terrain_draw(void) {
                 }
         }
 }
+
+#else // ---------------------------------------------------------------- rendering (lite)
+
+// View range adapts to the draw list: shrinks when the terrain uses up its share of the
+// budget, grows back when there is room. Cells are visited ring by ring outward from the
+// camera, so whatever does not fit is the far distance (it simply fogs out).
+static float s_viewR = 150;
+#define TERRAIN_BYTES 8800u
+#define LOD_DIST 56.0f // beyond this, lines follow a 16 m grid (a quarter of the commands)
+
+void terrain_draw(void) {
+    float camH = g_cam.y - terrain_h(g_cam.x, g_cam.z);
+    int step = camH > 70 ? 3 : 1; // high up (the briefing overview): coarser and further
+    float R = fminf(s_viewR * step, step > 1 ? 560.0f : 260.0f);
+    g_fog_end = R;
+    g_fog_start = R * 0.45f;
+    const float tx = (g_w * 0.5f + 4) / g_cam.f;
+    const float ty = (fmaxf(g_cam.cy, g_h - g_cam.cy) + 4) / g_cam.f;
+    const V3 eye = v3(g_cam.x, g_cam.y, g_cam.z);
+    const bool lines = g_gfx_pass == GFX_PASS_LINES;
+    const uint32_t start = g_dl_bytes;
+    const float ct = TC * step;
+    uint16_t lavaA = rgb(255, 120, 20), lavaB = rgb(150, 20, 0);
+    int cu = (int)(g_cam.x / ct), cv = (int)(g_cam.z / ct);
+    int K = (int)(R / ct) + 1;
+    bool full = false;
+    for (int k = 0; k <= K && !full; k++) {
+        for (int dv = -k; dv <= k && !full; dv++) {
+            int span = (dv == -k || dv == k) ? 1 : 2 * k; // whole row on the ring's edges, else 2 ends
+            for (int s = 0; s <= 2 * k && !full; s += span) {
+                int du = -k + s;
+                int i = (cu + du) * step, j = (cv + dv) * step, i2 = i + step, j2 = j + step;
+                if (i < 0 || j < 0 || i2 > TN - 1 || j2 > TN - 1) continue;
+                float h00 = H(i, j), h10 = H(i2, j), h01 = H(i, j2), h11 = H(i2, j2);
+                V3 c00 = gfx_to_cam(v3(i * TC, h00, j * TC)), c10 = gfx_to_cam(v3(i2 * TC, h10, j * TC));
+                V3 c01 = gfx_to_cam(v3(i * TC, h01, j2 * TC)), c11 = gfx_to_cam(v3(i2 * TC, h11, j2 * TC));
+                float zmin = fminf(fminf(c00.z, c10.z), fminf(c01.z, c11.z));
+                float zmax = fmaxf(fmaxf(c00.z, c10.z), fmaxf(c01.z, c11.z));
+                if (zmax < NEAR_Z || zmin > R) continue;
+                const V3 *cs[4] = {&c00, &c10, &c01, &c11};
+                int l = 0, r = 0, u = 0, d = 0;
+                for (int q = 0; q < 4; q++) {
+                    float zz = fmaxf(cs[q]->z, NEAR_Z);
+                    if (cs[q]->x < -zz * tx) l++;
+                    if (cs[q]->x > zz * tx) r++;
+                    if (cs[q]->y > zz * ty) u++;
+                    if (cs[q]->y < -zz * ty) d++;
+                }
+                if (l == 4 || r == 4 || u == 4 || d == 4) continue;
+                if (!lines) {
+                    V3 w00 = v3(i * TC - eye.x, h00 - eye.y, j * TC - eye.z);
+                    V3 nA = v3(h00 - h10, ct, h10 - h11), nB = v3(h01 - h11, ct, h00 - h01);
+                    if (dot(nA, w00) < 0) { V3 p[3] = {c00, c10, c11}; gfx_poly(p, 3, 0); }
+                    if (dot(nB, w00) < 0) { V3 p[3] = {c00, c11, c01}; gfx_poly(p, 3, 0); }
+                    continue;
+                }
+                uint16_t col = g_md.edge;
+                // far away: only every other grid line, each spanning two cells
+                V3 ex = c10, ez = c01;
+                float hx = h10, hz = h01;
+                if (step == 1 && fminf(c00.z, c11.z) > LOD_DIST) {
+                    if ((i | j) & 1) continue;
+                    int ia = i + 2 > TN - 1 ? TN - 1 : i + 2, ja = j + 2 > TN - 1 ? TN - 1 : j + 2;
+                    hx = H(ia, j); hz = H(i, ja);
+                    ex = gfx_to_cam(v3(ia * TC, hx, j * TC));
+                    ez = gfx_to_cam(v3(i * TC, hz, ja * TC));
+                }
+                bool lava = g_lava_level > -1e8f && h00 <= g_lava_level + 0.05f;
+                if (lava && hx <= g_lava_level + 0.05f) {
+                    float w = sinf(g_time * 1.7f + i * 0.9f + j * 0.6f);
+                    gfx_line(c00, ex, mixc(lavaB, lavaA, (int)(128 + w * 100)), L_Z | L_FOG);
+                } else {
+                    gfx_line(c00, ex, col, L_Z | L_FOG);
+                }
+                if (lava && hz <= g_lava_level + 0.05f) {
+                    float w = sinf(g_time * 1.3f - i * 0.5f + j * 0.8f);
+                    gfx_line(c00, ez, mixc(lavaB, lavaA, (int)(128 + w * 100)), L_Z | L_FOG);
+                } else {
+                    gfx_line(c00, ez, col, L_Z | L_FOG);
+                }
+                if (g_dl_bytes - start > TERRAIN_BYTES) full = true;
+            }
+        }
+    }
+#ifdef RR_DEBUG_LITE
+    static int dbg;
+    if (lines && ++dbg % 300 == 0)
+        e32_log("lite terrain: R=%.0f step=%d bytes=%u full=%d total=%u lines=%d", R, step, (unsigned)(g_dl_bytes - start), full, (unsigned)g_dl_bytes, g_lines_drawn);
+#endif
+    if (lines) {
+        if (full) s_viewR = fmaxf(70.0f, s_viewR - 8);
+        else if (g_dl_bytes - start < TERRAIN_BYTES * 8 / 10) s_viewR = fminf(230.0f, s_viewR + 3);
+    }
+}
+#endif
