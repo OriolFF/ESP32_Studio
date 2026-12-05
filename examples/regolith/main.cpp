@@ -94,6 +94,15 @@ static Walker s_walk[MAX_WALK];
 static V3 s_star[NSTAR];
 static uint8_t s_star_b[NSTAR];
 static float s_shake;
+// mission briefing flyover at the start of each moon: overview, every crew pad, then home
+#define STOP_OVERVIEW (-1)
+static float s_introT = -1;      // >= 0 while the briefing plays
+static int s_stops[MAX_PAD + 1], s_nstops, s_stop;
+static float s_stopT;
+static V3 s_look;
+static V3 s_campos;
+static float s_camyaw;
+static bool s_camsnap = true;
 
 // ---------------------------------------------------------------- sound
 static uint8_t s_snd_thrust[3300], s_snd_boom[16000], s_snd_impact[20000];
@@ -260,6 +269,56 @@ static void spawn_ship(void) {
     s_boardT = 0;
 }
 
+static float stop_len(int i) { return s_stops[i] == STOP_OVERVIEW ? 3.4f : 3.0f; }
+
+static void intro_begin(void) {
+    // overview first, then the crew pads as a nearest-neighbour tour from base, then base
+    s_nstops = 0;
+    s_stops[s_nstops++] = STOP_OVERVIEW;
+    int base = pad_base();
+    bool used[MAX_PAD] = {false};
+    float x = g_pad[base].x, z = g_pad[base].z;
+    for (;;) {
+        int best = -1;
+        float bd = 1e9f;
+        for (int i = 0; i < g_npad; i++) {
+            if (used[i] || g_pad[i].type != PAD_CREW) continue;
+            float d = dist2d(x, z, g_pad[i].x, g_pad[i].z);
+            if (d < bd) { bd = d; best = i; }
+        }
+        if (best < 0) break;
+        used[best] = true;
+        s_stops[s_nstops++] = best;
+        x = g_pad[best].x;
+        z = g_pad[best].z;
+    }
+    s_stops[s_nstops++] = base;
+    s_stop = 0;
+    s_stopT = 0;
+    s_introT = 0;
+    s_msg_t = 0;
+    s_camsnap = true;
+}
+
+static void intro_end(void) {
+    s_introT = -1;
+    // hand over to the chase camera from wherever the flyover is now (it swoops in)
+    s_camyaw = atan2f(s_look.x - s_campos.x, s_look.z - s_campos.z);
+    char a[40];
+    snprintf(a, sizeof a, "RESCUE %d CREW", s_total);
+    message(a, "GOOD LUCK", 2.0f);
+}
+
+static void intro_update(float dt, uint32_t pressed) {
+    s_introT += dt;
+    s_stopT += dt;
+    if (pressed & (E32_BTN_A | E32_BTN_START)) { intro_end(); return; }
+    if (s_stopT > stop_len(s_stop)) {
+        s_stopT = 0;
+        if (++s_stop >= s_nstops) intro_end();
+    }
+}
+
 static void start_level(int lvl) {
     g_level = lvl;
     g_md = g_moons[lvl % 3];
@@ -287,6 +346,7 @@ static void start_level(int lvl) {
     snprintf(a, sizeof a, "MOON %d: %s", lvl + 1, g_md.name);
     snprintf(b, sizeof b, "%d CREW STRANDED", s_total);
     message(a, b, 3.5f);
+    if (!g_demo) intro_begin();
     e32_log("t=%.1f level %d %s: grav %.2f, %d pads, %d crew, lava %s, vents %d", g_time, lvl + 1, g_md.name, g_md.grav,
             g_npad - 1, s_total, g_md.lava ? "yes" : "no", g_nvent);
 }
@@ -861,11 +921,45 @@ static void sim(float dt) {
 }
 
 // ---------------------------------------------------------------- camera
-static V3 s_campos;
-static float s_camyaw;
-static bool s_camsnap = true;
+
+static void intro_camera(float dt) {
+    int st = s_stops[s_stop];
+    V3 want, look;
+    if (st == STOP_OVERVIEW) {
+        float cx = 0, cz = 0, R = 0;
+        for (int i = 0; i < g_npad; i++) { cx += g_pad[i].x; cz += g_pad[i].z; }
+        cx /= g_npad; cz /= g_npad;
+        for (int i = 0; i < g_npad; i++) R = fmaxf(R, dist2d(cx, cz, g_pad[i].x, g_pad[i].z));
+        float a = g_pad[pad_base()].domeYaw + s_stopT * 0.08f;
+        float cy = terrain_h(cx, cz);
+        want = v3(cx - sinf(a) * (R + 60), cy + R * 0.8f + 50, cz - cosf(a) * (R + 60));
+        look = v3(cx, cy, cz);
+    } else {
+        const Pad &p = g_pad[st];
+        float a = p.domeYaw + PI_F * 0.75f + s_stopT * 0.22f;
+        float d = p.type == PAD_BASE ? 40.0f : 30.0f;
+        want = v3(p.x - sinf(a) * d, p.y + 16, p.z - cosf(a) * d);
+        look = v3((p.x + p.domeX) * 0.5f, p.y + 1.5f, (p.z + p.domeZ) * 0.5f);
+    }
+    // the overview looks from far away: push the fog out while it shows
+    float fe = st == STOP_OVERVIEW ? 480.0f : 260.0f;
+    g_fog_end += (fe - g_fog_end) * (1 - expf(-3.0f * dt));
+    g_fog_start = g_fog_end * 0.35f;
+    float k = 1 - expf(-2.4f * dt);
+    if (s_camsnap) { s_campos = want; g_fog_end = fe; g_fog_start = fe * 0.35f; s_look = look; s_camsnap = false; }
+    s_campos = s_campos + (want - s_campos) * k;
+    s_look = s_look + (look - s_look) * k;
+    float gh = terrain_h(s_campos.x, s_campos.z);
+    if (s_campos.y < gh + 4) s_campos.y = gh + 4;
+    float dx = s_look.x - s_campos.x, dz = s_look.z - s_campos.z;
+    float hd = fmaxf(0.5f, sqrtf(dx * dx + dz * dz));
+    gfx_camera(s_campos.x, s_campos.y, s_campos.z, atan2f(dx, dz), atan2f(s_campos.y - s_look.y, hd), 70, 0, 10);
+}
 
 static void update_camera(float dt) {
+    if (s_introT >= 0 && s_state != GS_TITLE) { intro_camera(dt); return; }
+    g_fog_start = 90;
+    g_fog_end = 260;
     const Ship &s = g_ship;
     V3 focus = s.alive ? s.p : s_wreck;
     float yawT, dist, height, ahead;
@@ -896,6 +990,7 @@ static void update_camera(float dt) {
     float gh = terrain_h(s_campos.x, s_campos.z);
     if (s_campos.y < gh + 3) s_campos.y = gh + 3;
     V3 look = v3(focus.x + fx * ahead, focus.y - (ahead > 0 ? 1.0f : 0.0f), focus.z + fz * ahead);
+    s_look = look;
     float dx = look.x - s_campos.x, dz = look.z - s_campos.z;
     float hd = fmaxf(0.5f, sqrtf(dx * dx + dz * dz));
     float yaw = atan2f(dx, dz), pitch = atan2f(s_campos.y - look.y, hd);
@@ -1442,6 +1537,69 @@ static void draw_hud_text(void) {
     }
 }
 
+// briefing: a bracket around the pad being shown, and what to do there
+static void draw_brief_marker(void) {
+    int st = s_stops[s_stop];
+    if (st == STOP_OVERVIEW) { // label every pad on the overview
+        for (int i = 0; i < g_npad; i++) {
+            float sx, sy;
+            const Pad &p = g_pad[i];
+            if (!gfx_world_to_screen(v3(p.x, p.y + 3, p.z), &sx, &sy)) continue;
+            uint16_t c = p.type == PAD_BASE ? g_md.beam : C_CREW;
+            int x = (int)sx, y = (int)sy, r = 7;
+            fb_rect(x - r, y - r, 2 * r + 1, 2 * r + 1, c);
+            gfx_line2d(x, y - r, x, y - r - 10, c);
+        }
+        return;
+    }
+    const Pad &p = g_pad[st];
+    float sx, sy;
+    if (!gfx_world_to_screen(v3(p.x, p.y + 1, p.z), &sx, &sy)) return;
+    int x = (int)sx, y = (int)sy, r = 26 + (int)(4 * sinf(g_time * 6));
+    uint16_t c = p.type == PAD_BASE ? g_md.beam : C_CREW;
+    for (int k = -1; k <= 1; k += 2)
+        for (int j = -1; j <= 1; j += 2) {
+            gfx_line2d(x + k * r, y + j * r, x + k * (r - 9), y + j * r, c);
+            gfx_line2d(x + k * r, y + j * r, x + k * r, y + j * (r - 9), c);
+        }
+}
+
+static void draw_brief_text(void) {
+    char a[64], b[64];
+    snprintf(a, sizeof a, "MISSION BRIEFING - MOON %d %s", g_level + 1, g_md.name);
+    text_c(8, a, C_HUD, 1);
+    int pads = 0;
+    for (int i = 0; i < g_npad; i++) if (g_pad[i].type == PAD_CREW) pads++;
+    snprintf(b, sizeof b, "GRAVITY %.1f   %d CREW ON %d PADS%s%s", g_md.grav, s_total, pads,
+             g_md.lava ? "   LAVA" : "", g_nvent ? "   GEYSERS" : "");
+    text_c(22, b, C_HUD_DIM, 1);
+    int st = s_stops[s_stop];
+    const char *l1, *l2 = b;
+    if (st == STOP_OVERVIEW) {
+        l1 = "SURVEY ZONE";
+        snprintf(b, sizeof b, "FLY TO EACH PAD, LAND SOFTLY, BRING THE CREW HOME");
+    } else if (g_pad[st].type == PAD_BASE) {
+        l1 = "HOME BASE";
+        snprintf(b, sizeof b, "DROP OFF CREW - REFUEL - REPAIR. YOU START HERE");
+    } else {
+        const Pad &p = g_pad[st];
+        snprintf(a, sizeof a, "PAD %d: %d CREW", st, p.crew);
+        l1 = a;
+        float d = dist2d(p.x, p.z, g_pad[pad_base()].x, g_pad[pad_base()].z);
+        snprintf(b, sizeof b, "OXYGEN %d:%02d   %dM FROM BASE%s", (int)p.o2 / 60, (int)p.o2 % 60, (int)d,
+                 p.y - g_pad[pad_base()].y > 10 ? "   ON A MESA" : "");
+    }
+    text_c(g_h - 52, l1, st >= 0 && g_pad[st].type == PAD_CREW ? C_CREW : C_HUD, 2);
+    text_c(g_h - 30, l2, C_HUD, 1);
+    if (((int)(g_time * 2) & 1) == 0) text_c(g_h - 16, "A / START: SKIP", C_HUD_DIM, 1);
+    // progress dots
+    for (int i = 0; i < s_nstops; i++) {
+        int x = g_w / 2 - s_nstops * 6 + i * 12;
+        if (i == s_stop) e32_fill_rect(x, 34, 6, 4, C_HUD);
+        else e32_draw_rect(x, 34, 6, 4, C_HUD_DIM);
+    }
+}
+
 static void draw_title(void) {
     int y = 30;
     const char *t = "REGOLITH";
@@ -1515,6 +1673,12 @@ void app_frame(uint32_t dt_ms) {
         break;
     }
     case GS_PLAY:
+        if (s_introT >= 0) { // the world waits while the briefing plays
+            g_time += dt;
+            effects_update(dt);
+            intro_update(dt, pressed);
+            break;
+        }
         if (pressed & (E32_BTN_START | E32_BTN_MENU)) { s_state = GS_PAUSE; break; }
         sim(dt);
         break;
@@ -1538,7 +1702,9 @@ void app_frame(uint32_t dt_ms) {
 
     update_camera(dt);
     render_world();
-    if (s_state != GS_TITLE) draw_hud_fb();
+    bool brief = s_introT >= 0 && s_state == GS_PLAY;
+    if (brief) { fb_dim(0, 0, g_w, 44); fb_dim(0, g_h - 58, g_w, 58); draw_brief_marker(); }
+    else if (s_state != GS_TITLE) draw_hud_fb();
     else fb_dim(16, g_h - 54, g_w - 32, 46);
     if (s_flash > 0) {
         int k = (int)(s_flash * 140);
@@ -1548,7 +1714,8 @@ void app_frame(uint32_t dt_ms) {
     if (s_state == GS_TITLE) {
         draw_title();
     } else {
-        draw_hud_text();
+        if (brief) draw_brief_text();
+        else draw_hud_text();
         if (s_state == GS_PAUSE) text_c(g_h / 2 - 12, "PAUSED", E32_WHITE, 3);
         if (s_state == GS_GAMEOVER) {
             text_c(g_h / 2 - 30, "GAME OVER", C_WARN, 4);
